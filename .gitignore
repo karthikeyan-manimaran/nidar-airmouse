@@ -1,0 +1,17 @@
+# colcon build output (machine-specific - each machine builds its own)
+build/
+install/
+log/
+# third-party drivers cloned by setup_jetson.sh
+src/sllidar_ros2/
+src/realsense-ros/
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+# competition brief from the organisers (keep local)
+*.pdf
+# models / large files
+*.engine
+*.pt
+*.onnx

@@ -1,0 +1,5 @@
+# NIDAR AirMouse device rules  ->  /etc/udev/rules.d/99-nidar.rules
+# Pixhawk 6X Pro on the Orin NX UART: readable/writable without sudo
+KERNEL=="ttyTHS1", MODE="0666", GROUP="dialout"
+# RPLidar S3 (Silicon Labs CP210x USB-UART): stable name /dev/rplidar instead of ttyUSB0/1/...
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="rplidar", MODE="0666", GROUP="dialout"

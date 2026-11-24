@@ -1,0 +1,69 @@
+# ---------------------------------------------------------------------------
+# PX4 parameters for NIDAR AirMouse - GPS-denied indoor flight.
+#   Sensors fused by PX4 EKF2:  IMU + optical flow (CAN) + rangefinder
+#                               + external vision pose from the Orin
+#                                 (lidar SLAM corrected D455 visual odometry)
+# Set in QGroundControl > Vehicle Setup > Parameters, then reboot.
+#
+# !! STARTING POINT for PX4 v1.14 / v1.15.  Names and enum values change between
+# !! releases - check every line against the parameter reference of the exact
+# !! firmware you flash.  [YOURS] = depends on hardware you chose.
+# ---------------------------------------------------------------------------
+
+# --- companion link: Orin NX /dev/ttyTHS1 <-> Pixhawk TELEM2 ---
+MAV_1_CONFIG        102      # TELEM2
+MAV_1_MODE          2        # Onboard (streams attitude/local position/distance sensor at high rate)
+MAV_1_RATE          0        # auto (max for the baud rate)
+SER_TEL2_BAUD       921600
+MAV_1_FORWARD       0
+
+# --- optical flow on CAN (DroneCAN) ---
+UAVCAN_ENABLE       2        # sensors automatic config
+# [YOURS] UAVCAN_SUB_FLOW 1 / UAVCAN_SUB_RNG 1 (depends on PX4 version + flow module)
+# [YOURS] SENS_FLOW_ROT, SENS_FLOW_MINHGT, SENS_FLOW_MAXHGT
+
+# --- EKF2: no GPS; flow velocity + range height + external vision position & yaw ---
+EKF2_GPS_CTRL       0        # GPS off
+EKF2_OF_CTRL        1        # fuse optical flow
+EKF2_RNG_CTRL       1        # rangefinder aiding
+EKF2_HGT_REF        2        # height reference = range sensor (flat arena floor)
+EKF2_BARO_CTRL      1
+EKF2_EV_CTRL        9        # external vision: 1 horizontal position + 8 yaw  (NOT vertical: range does height)
+EKF2_EV_DELAY       60       # ms - measure: time from camera/scan to /mavros/vision_pose/pose arrival
+EKF2_EVP_NOISE      0.05     # m
+EKF2_EVA_NOISE      0.05     # rad
+EKF2_EV_NOISE_MD    1        # use the noise parameters above (we send no covariance)
+EKF2_MAG_TYPE       5        # magnetometer OFF: indoor steel/motors corrupt it; yaw comes from vision
+EKF2_EV_POS_X       0.0      # vision pose is already for base_link (FC centre)
+COM_ARM_WO_GPS      1
+# [YOURS] EKF2_OF_POS_X/Y/Z, EKF2_RNG_POS_X/Y/Z, EKF2_OF_DELAY
+
+# --- position control (indoor, slow, level - keeps the 2D lidar plane flat) ---
+MPC_POS_MODE        4        # acceleration based (smooth)
+MPC_TILTMAX_AIR     10
+MPC_XY_VEL_MAX      0.8
+MPC_XY_CRUISE       0.5
+MPC_ACC_HOR         1.0
+MPC_ACC_HOR_MAX     1.5
+MPC_Z_VEL_MAX_UP    0.6
+MPC_Z_VEL_MAX_DN    0.4
+MPC_TKO_SPEED       0.5
+MPC_LAND_SPEED      0.4
+MPC_XY_P            0.95     # position hold gain - tune on the real airframe
+MPC_XY_VEL_P_ACC    1.8
+MPC_XY_VEL_I_ACC    0.4
+MPC_XY_VEL_D_ACC    0.2
+
+# --- failsafes (rules: low battery, command-link loss, geofence, abort, recall) ---
+COM_OF_LOSS_T       0.5      # no OFFBOARD setpoint for 0.5 s -> offboard-loss failsafe
+COM_OBL_RC_ACT      4        # offboard loss -> Land   (older firmware: COM_OBL_ACT - check enum)
+COM_POS_FS_DELAY    1        # s of bad position estimate before failsafe
+COM_POSCTL_NAVL     2        # position control lost without RC -> Land
+NAV_RCL_ACT         5        # RC loss -> Land  [adjust to your safety-pilot procedure]
+NAV_DLL_ACT         3        # GCS link loss -> Land (only after a MAVLink GCS was seen)
+COM_DL_LOSS_T       5
+COM_LOW_BAT_ACT     2        # low battery -> Land (Return needs GPS)
+# [YOURS] BAT1_N_CELLS, BAT1_V_CHARGED, BAT1_V_EMPTY, BAT1_LOW_THR 0.20, BAT1_CRIT_THR 0.10
+GF_ACTION           5        # geofence breach -> Land
+GF_MAX_VER_DIST     2.2      # ceiling is 2.44 m (8 ft); the companion also enforces XY + height limits
+COM_DISARM_LAND     2

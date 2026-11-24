@@ -1,0 +1,118 @@
+# ===========================================================================
+#  NIDAR AirMouse - main tunables.  Edit this file during the 5-minute setup.
+#  (All values below are the defaults; they are already compiled into the nodes.)
+# ===========================================================================
+
+# ---- shared by every node -------------------------------------------------
+/**:
+  ros__parameters:
+    map_frame: map
+    base_frame: base_link
+
+    # ---- ARENA GRID: set these on the day --------------------------------
+    # The grid is defined relative to the LAUNCH pose: launch heading = grid
+    # +column direction.  Place the drone on the launch pad facing along the
+    # column axis (or set grid_yaw_deg: 90/180/270 if it faces another way).
+    cell_size: 1.0          # m per grid box (ask organisers; rooms 2x2 m, corridor 1 m)
+    start_col: 0            # 0-based column of the box holding the launch point (A=0, B=1, ...)
+    start_row: 0            # 0-based row of that box (row "1" = 0)
+    start_off_x: 0.5        # launch point inside that box, metres from its corner (along +col)
+    start_off_y: 0.5        #   ... and along +row
+    grid_yaw_deg: 0.0
+    flip_rows: false        # true if row numbers increase to the RIGHT of the column direction
+
+    expected_survivors: 6
+    r_hard: 0.30            # planner never goes closer than this to a wall (m)
+    plan_factor: 2          # planning grid = slam resolution(0.05) * 2 = 0.10 m
+
+# ---- sensor fusion (D455 VO + flow velocity + gyro + rangefinder; SLAM -> PX4) ----
+nidar_fusion:
+  ros__parameters:
+    vo_topic: /vo/odom                                   # rtabmap rgbd_odometry (vo.launch.py)
+    vel_topic: /mavros/local_position/velocity_body      # PX4 flow-based velocity
+    imu_topic: /mavros/imu/data
+    range_topic: /mavros/distance_sensor/rangefinder_pub # check `ros2 topic list | grep distance`
+    send_vision: true        # SLAM pose -> PX4 EKF2 external vision (needed for tight position hold)
+    vision_rate: 30.0
+    r_vo_pos: 0.03
+    r_vel: 0.12
+    vo_vel_gate: 0.6         # reject VO steps that disagree with flow by more than this (m/s)
+
+# ---- MAVROS / Pixhawk bridge ----------------------------------------------
+nidar_flight:
+  ros__parameters:
+    target_alt: 1.2         # cruise height (m). Ceiling is 2.44 m (8 ft).
+    max_alt: 2.0            # hard ceiling: above this the node forces a descent
+    max_vz: 0.35
+    cmd_timeout: 0.5        # no velocity command for this long -> hover
+    autopilot: px4          # px4 | ardupilot   (px4: OFFBOARD + AUTO.LAND; take-off = OFFBOARD velocity climb)
+    takeoff_vz: 0.5         # climb speed during take-off (m/s)
+    coordinate_frame: 8     # MAV_FRAME_BODY_NED  (try 9 BODY_OFFSET_NED if your FCU rejects 8)
+    position_hold: true     # when stopped, hold a PX4 position setpoint (uses the fused EV+flow estimate)
+    hold_v: 0.04
+
+# ---- navigator --------------------------------------------------------------
+nidar_navigator:
+  ros__parameters:
+    v_max: 0.55             # m/s cruise.  Raise once the lidar plane stays level at speed.
+    v_min_move: 0.12
+    accel: 0.5
+    lookahead: 0.55
+    goal_tol: 0.30
+    yaw_snap_deg: 90.0      # keep heading aligned with maze axes (smaller footprint in corridors); 0 = off
+    yaw_rate_max: 0.8
+    spin_rate: 0.8          # rad/s (full turn = 7.9 s; spins end early once the room is covered)
+    r_swept: 0.36           # circumscribed radius: 0.5 m square (400 frame + 2*50 prop) -> 0.354 m
+    path_min_clear: 0.33
+    depth_stop_enable: true
+
+# ---- mission manager --------------------------------------------------------
+nidar_mission:
+  ros__parameters:
+    time_limit_s: 1800.0    # rules: 30 min from take-off
+    time_margin_s: 90.0
+    avg_return_speed: 0.35
+    battery_return_pct: 25.0
+    battery_land_pct: 12.0
+    return_when_all_found: true
+    spin_enable: true
+    spin_radius: 2.5
+    spin_min_new_cells: 45
+    spin_done_cells: 12
+    camera_fov_deg: 87.0    # D455 RGB horizontal FOV
+    camera_range: 3.5       # how far your YOLO model reliably detects a survivor (m)
+    land_at_exit: true
+    # geofence in the launch frame (+x = launch heading). Arena <= 15x15 m.
+    fence_enable: true
+    fence_x_min: -1.5
+    fence_x_max: 16.5
+    fence_y_min: -16.5
+    fence_y_max: 16.5
+
+# ---- survivor localisation -------------------------------------------------
+nidar_survivors:
+  ros__parameters:
+    depth_topic: /camera/aligned_depth_to_color/image_raw
+    info_topic: /camera/color/camera_info
+    target_labels: [""]     # e.g. ["person", "dummy"]; [""] accepts every class
+    min_score: 0.55
+    min_hits: 3             # distinct frames needed before a survivor is "confirmed"
+    merge_radius: 0.6       # two detections closer than this are the same survivor
+    max_survivors: 6
+    use_lidar: true         # use the RPLidar range on the detection bearing when it agrees with depth
+    lidar_gate: 0.45
+
+# ---- forward depth tunnel check --------------------------------------------
+nidar_depth_safety:
+  ros__parameters:
+    half_width: 0.32
+    half_height: 0.30
+    zmax: 3.0
+
+# ---- GCS web UI -----------------------------------------------------------
+nidar_gcs:
+  ros__parameters:
+    port: 8080
+    video_width: 480
+    video_fps: 10.0
+    px_per_m: 40
