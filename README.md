@@ -22,6 +22,7 @@ the exit, all from one command on a Jetson.
 4. [PX4 setup](#4-px4-setup)
 5. [Running](#5-running)
 6. [Competition-day checklist](#6-competition-day-checklist)
+6b. [First flights – step by step](#6b-first-flights--step-by-step)
 7. [How it works](#7-how-it-works)
 8. [Configuration reference](#8-configuration-reference)
 9. [Testing without the drone](#9-testing-without-the-drone)
@@ -170,11 +171,28 @@ During the 5-minute setup:
 1. **Grid**: edit `src/nidar_nav/config/nidar.yaml` → `cell_size`, `start_col`, `start_row`, `start_off_x/y`
    (which grid box the launch pad is in). Prepare a copy per layout in advance.
 2. **Place the drone facing the +column direction** of the arena grid (or set `grid_yaw_deg` / `flip_rows`).
-3. Power on, run `nidar`, open the ground station.
-4. Wait until the map appears, the camera shows, and the status has no `SLAM POSE LOST`.
-5. Optional sanity check in a second terminal: `ros2 topic echo /nidar/fusion/status` → `vo_ok`, `vel_ok`,
-   `range_ok`, `vision_ok` all `true`.
-6. Press **START MISSION**. Hands off – any input counts as manual intervention.
+3. RC transmitter **on**, mode switch on **Position** (not Offboard), pilot ready on the kill switch.
+4. Power on, run `nidar`, open the ground station (`http://<jetson-ip>:8080`).
+5. Wait until the map appears, the camera shows, and the status has no `SLAM POSE LOST`.
+6. Sanity check in a second terminal (`source ~/nidar/install/setup.bash`):
+   `ros2 topic echo /nidar/fusion/status` → `vo_ok`, `vel_ok`, `range_ok`, `vision_ok`, `compass_ok`,
+   `compass_axis_learnt` all `true`.
+7. Press **START MISSION**. Hands off – any input counts as manual intervention. In an emergency:
+   **TAKE RC CONTROL** (pilot flies), **ABORT / LAND**, or the RC kill switch / **E-STOP**.
+
+## 6b. First flights – step by step
+
+Never skip a step; stop at the first one that misbehaves. Details in [`docs/SETUP.md`](docs/SETUP.md) section 5.
+
+| # | Test | Pass when |
+|---|---|---|
+| 1 | **Bench, props off**: run `nidar`, carry the drone around a corridor mock-up | map builds, drone arrow moves the right way, QGC local position follows, all `/nidar/fusion/status` flags true, a person in front of the camera becomes a survivor marker |
+| 2 | **Hover by hand in Position mode** (with `nidar` running so PX4 gets the vision pose) | holds within ~10 cm and keeps heading for 1 min, hands off; tune `EKF2_EV_DELAY` here |
+| 3 | **Tethered Offboard take-off** (`/nidar/flight/cmd` → `takeoff`, then `land`) | climbs to 1.2 m, holds still |
+| 4 | **Direction check** (tethered): small `/nidar/cmd_vel` forward / left / yaw | moves forward / left, spins on the spot without drifting, holds when commands stop |
+| 5 | **Takeover drill**: TAKE RC CONTROL button and RC switch → Position; ABORT / LAND | pilot gets the drone holding position; abort lands |
+| 6 | **Autonomous, one room then one corridor**, `v_max: 0.3` | no wall contact, map crisp, `compass_ok` true |
+| 7 | **Full mock maze with dummies**, timed | survivors tagged in the right grid boxes, returns and lands |
 
 ## 7. How it works
 
@@ -244,7 +262,9 @@ been seen by the camera yet, and revisits unseen areas before returning, so no r
 ### Safety / failsafes
 Return to exit when the estimated way home would exceed the 30-minute limit (plus margin); battery return at 25 %
 and land at 12 %; geofence box around the arena and a 2.0 m ceiling; land if SLAM pose is lost for 6 s or PX4
-odometry stops; hover if the autonomy stops commanding; PX4's own failsafes for offboard/RC/data-link loss.
+odometry stops; hold position if the autonomy stops commanding (carrot stands still); PX4's own failsafes for
+offboard/RC/data-link loss. The safety pilot can always take over: GCS **TAKE RC CONTROL** or RC switch →
+Position mode (autonomy stops, state `MANUAL_RC`), RC kill switch, or GCS **E-STOP**.
 
 ### Repository layout
 ```
@@ -258,10 +278,12 @@ src/nidar_nav/
   config/nidar.yaml         all tunables
   config/slam_toolbox.yaml  SLAM settings
   launch/bringup.launch.py  everything (mavros, sensors, vo, autonomy)
+  launch/sensors.launch.py  RPLidar, RealSense, mounting offsets (static TFs)
+  launch/vo.launch.py       rtabmap RGB-D visual odometry
   nidar_nav/fusion*.py      sensor fusion (8-state KF) + vision bridge to PX4
   nidar_nav/lidar_compass.py, scan_leveler_node.py   absolute yaw from walls, tilt-levelled scans
   nidar_nav/setpoint.py     carrot (position + velocity feed-forward + yaw) setpoints
-  nidar_nav/flight_interface_node.py   PX4 OFFBOARD take-off/land, velocity + position-hold setpoints
+  nidar_nav/flight_interface_node.py   PX4 Offboard take-off/land, carrot setpoints, RC takeover (Position mode)
   nidar_nav/navigator_node.py, planner.py, costmap.py, reactive.py
   nidar_nav/mission_manager_node.py, frontier.py, coverage.py
   nidar_nav/survivor_localizer_node.py, lidar_refine.py, survivor_tracker.py
@@ -318,6 +340,8 @@ python3 tools/fake_world.py --cells 5 --fusion &               # fake world
 for n in scan_leveler fusion navigator mission_manager survivor_localizer depth_safety gcs_server; do
   ros2 run nidar_nav $n --ros-args --params-file src/nidar_nav/config/nidar.yaml & done
 # open http://localhost:8080 and press START
+# stop everything afterwards:
+pkill -f fake_world.py; pkill -f "lib/nidar_nav/"
 ```
 Result in a 5×5 maze (VO with 2 % scale error, yaw drift and dropouts, gyro with 0.5°/s bias, noisy flow,
 rangefinder spikes): 3/3 survivors in the correct grid boxes, returned and landed, 0 collisions, localisation

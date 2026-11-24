@@ -79,10 +79,21 @@ Fix, in this order, if wrong: lidar orientation (`lidar_yaw`) → mount offsets 
 
 ## 5. Flight-test ladder (stop at the first step that misbehaves)
 
-1. **Tethered / net hover** (OFFBOARD): `ros2 topic pub --once /nidar/flight/cmd std_msgs/String "{data: takeoff}"`; verify it climbs to 1.2 m and holds; `land` lands it.
-2. **Velocity response**: with the tether, publish small `/nidar/cmd_vel` (e.g. vx = 0.2) – confirm forward = forward and left = left (if it goes the wrong way or sideways, try `coordinate_frame: 9`, check lidar/camera mounting TFs). Verify the 0.5 s velocity watchdog hovers when you stop publishing.
-3. **Manual-abort drill**: practise the safety pilot switching out of OFFBOARD (e.g. to Position/Land with the RC mode switch) (the stack reports `MANUAL_OVERRIDE` and stops commanding) and the GCS ABORT button.
-4. **Autonomous in one open room, then one 1 m corridor** with `v_max: 0.3`. Watch `/nidar/nav/path`. Raise `v_max` only while the map stays crisp (a tilting drone tilts the lidar plane: if walls smear when it accelerates, lower `v_max`/`ANGLE_MAX`).
+0. **Position-mode hover by hand** (RC, no autonomy): with `nidar` running so PX4 gets the vision pose, hover in
+   **Position** mode with sticks centred for 1 minute. It must stay within ~10 cm and keep its heading. Tune
+   `EKF2_EV_DELAY` (README section 4) and PX4 position gains here until it does.
+1. **Tethered / net hover** (Offboard): `ros2 topic pub --once /nidar/flight/cmd std_msgs/String "{data: takeoff}"`;
+   it climbs to 1.2 m and holds (carrot = fixed position target). `{data: land}` lands it.
+2. **Direction check**: still tethered, publish a small `/nidar/cmd_vel` (`linear.x: 0.2`) for 2 s: it must move
+   **forward**; `linear.y: 0.2` → **left**; `angular.z: 0.5` → turns **counter-clockwise** seen from above while
+   staying on the spot (position held during the spin). If a direction is wrong, stop: check the lidar/camera
+   mounting TFs (`lidar_yaw`) and the EV frame. When you stop publishing, it must hold position (0.5 s watchdog).
+3. **Takeover drill**: practise both ways of taking over: the GCS **TAKE RC CONTROL** button and flipping the RC
+   switch to **Position**. In both, the pilot has the drone holding position and the GCS shows `MANUAL_RC`. Also
+   practise **ABORT / LAND**.
+4. **Autonomous in one open room, then one 1 m corridor** with `v_max: 0.3`. Watch `/nidar/nav/path` and
+   `/nidar/fusion/status` (`compass_ok` true). Raise `v_max` only while the map stays crisp; if walls smear when it
+   accelerates, lower `v_max` or PX4 `MPC_TILTMAX_AIR`.
 5. **Full maze mock-up** with dummies, timed, full GCS. Tune `camera_range`, `spin_min_new_cells`, `min_score`, `min_hits`, `target_labels`.
 
 ### Lidar self-hits
@@ -98,7 +109,9 @@ reactive layer brakes. Raise the lidar, or add a `laser_filters` box filter, or 
 | `/nidar/survivors` | `nidar_msgs/SurvivorArray` | confirmed survivors (map frame + grid box), latched |
 | `/nidar/detections` | `nidar_msgs/DetectionArray` | **input**: your YOLO output |
 | `/nidar/nav/goal`, `/nidar/nav/cmd`, `/nidar/nav/status`, `/nidar/nav/path` | PoseStamped / String | manager ↔ navigator |
-| `/nidar/cmd_vel` | `TwistStamped` (body FLU) | navigator → flight interface |
+| `/nidar/cmd_vel` | `TwistStamped` (body FLU) | navigator → flight interface (turned into carrot position + velocity + yaw setpoints) |
+| `/nidar/cmd/rc` | `std_msgs/Empty` | hand over to the RC pilot (PX4 Position mode) |
+| `/scan_level` | `LaserScan` | tilt-levelled scan (SLAM + lidar compass) |
 | `/nidar/flight/cmd`, `/nidar/flight/status` | `String` | `takeoff`/`land`/`kill`; `STANDBY…AIRBORNE…LANDED` |
 | `/nidar/depth_front_min` | `Float32` | nearest depth return in the drone's forward tunnel |
 
