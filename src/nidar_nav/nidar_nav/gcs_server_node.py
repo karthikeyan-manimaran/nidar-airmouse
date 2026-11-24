@@ -8,7 +8,8 @@ Open  http://<orin-ip>:8080  from any browser on the team's local network
   * live camera feed with detection boxes
   * mission state, elapsed time, battery, survivors list, progress
 and offers only the operator actions the rules allow: START, ABORT (land),
-TAKE RC CONTROL (PX4 Position mode for the safety pilot), EMERGENCY STOP.
+RC RUN (pilot flies, everything but autonomy runs), TAKE RC CONTROL (PX4 Position
+mode for the safety pilot), EMERGENCY STOP.
 """
 import json
 import math
@@ -48,7 +49,7 @@ img{width:100%;display:block;border-radius:4px;background:#000}
 .stats span{color:var(--mute);font-size:12px}
 table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;border-bottom:1px solid #2a3544}
 button{font:inherit;font-weight:700;border:0;border-radius:6px;padding:10px 16px;cursor:pointer;color:#fff}
-#start{background:var(--ok)}#abort{background:var(--warn)}#rc{background:#1f6feb}#estop{background:var(--bad)}
+#start{background:var(--ok)}#abort{background:var(--warn)}#rc{background:#1f6feb}#rcrun{background:#8957e5}#estop{background:var(--bad)}
 .col{display:flex;flex-direction:column;gap:12px}.btns{display:flex;gap:8px;flex-wrap:wrap}
 .bar{height:8px;background:#2a3544;border-radius:4px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--acc)}
 </style></head><body>
@@ -66,14 +67,17 @@ button{font:inherit;font-weight:700;border:0;border-radius:6px;padding:10px 16px
 <div class="bar"><i id="tbar" style="width:0"></i></div><small style="color:var(--mute)">flight time vs 30 min limit</small></div>
 <div class="card"><h2>Survivors</h2><table><thead><tr><th>#</th><th>Grid box</th><th>x,y (m)</th><th>conf</th></tr></thead><tbody id="sv"></tbody></table></div>
 <div class="card"><h2>Operator</h2><div class="btns">
-<button id="start">START MISSION</button><button id="abort">ABORT / LAND</button><button id="rc">TAKE RC CONTROL</button><button id="estop">E-STOP</button></div>
-<small style="color:var(--mute);display:block;margin-top:6px">TAKE RC CONTROL switches the Pixhawk to POSITION mode: the RC transmitter flies the drone (centred sticks = hold position). Autonomy stops.</small></div>
+<button id="start">START MISSION</button><button id="rcrun">RC RUN</button><button id="abort">ABORT / LAND</button><button id="rc">TAKE RC CONTROL</button><button id="estop">E-STOP</button></div>
+<small style="color:var(--mute);display:block;margin-top:6px"><b>START MISSION</b>: fully autonomous flight through the maze.<br>
+<b>RC RUN</b>: you fly with the RC (Position mode); 2D mapping, position estimation to PX4, camera and survivor detection/tagging all run - no autonomous navigation.<br>
+<b>TAKE RC CONTROL</b>: during an autonomous mission, switches the Pixhawk to Position mode so the RC flies the drone. Autonomy stops.</small></div>
 </div></main>
 <script>
 const $=id=>document.getElementById(id);
 function post(p){return fetch(p,{method:'POST'}).catch(()=>{})}
 $('start').onclick=()=>{if(confirm('Start autonomous mission?'))post('/api/start')};
 $('abort').onclick=()=>{if(confirm('Abort and land now?'))post('/api/abort')};
+$('rcrun').onclick=()=>{if(confirm('RC RUN: you fly with the RC in POSITION mode.\n\nMapping, estimation, camera and survivor tagging run; the drone is NOT flown autonomously. The current position becomes the grid origin / entry point.'))post('/api/rc_run')};
 $('rc').onclick=()=>{if(confirm('Hand control to the RC pilot?\n\nPixhawk switches to POSITION mode. Make sure the RC transmitter is ON and the pilot is ready. Autonomy stops.'))post('/api/rc')};
 $('estop').onclick=()=>{if(confirm('EMERGENCY STOP: cut motors now?'))post('/api/estop')};
 function fmt(s){s=Math.floor(s);return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
@@ -144,6 +148,7 @@ class GcsServer(Node):
         self.abort_pub = self.create_publisher(Empty, "/nidar/cmd/abort", QOS_RELIABLE)
         self.estop_pub = self.create_publisher(Empty, "/nidar/cmd/estop", QOS_RELIABLE)
         self.rc_pub = self.create_publisher(Empty, "/nidar/cmd/rc", QOS_RELIABLE)
+        self.rc_run_pub = self.create_publisher(Empty, "/nidar/cmd/rc_run", QOS_RELIABLE)
 
         self.httpd = ThreadingHTTPServer(("0.0.0.0", int(g("port"))), self.make_handler())
         self.httpd.daemon_threads = True
@@ -368,7 +373,8 @@ class GcsServer(Node):
             def do_POST(self):
                 try:
                     pub = {"/api/start": node.start_pub, "/api/abort": node.abort_pub,
-                           "/api/estop": node.estop_pub, "/api/rc": node.rc_pub}.get(self.path)
+                           "/api/estop": node.estop_pub, "/api/rc": node.rc_pub,
+                           "/api/rc_run": node.rc_run_pub}.get(self.path)
                     if pub is None:
                         self._send(404, b"not found", "text/plain")
                         return

@@ -22,6 +22,7 @@ the exit, all from one command on a Jetson.
 4. [PX4 setup](#4-px4-setup)
 5. [Running](#5-running)
 6. [Competition-day checklist](#6-competition-day-checklist)
+6a. [RC test flights with the estimation (RC RUN)](#6a-rc-test-flights-with-the-estimation-rc-run)
 6b. [First flights – step by step](#6b-first-flights--step-by-step)
 7. [How it works](#7-how-it-works)
 8. [Configuration reference](#8-configuration-reference)
@@ -152,7 +153,10 @@ flight interface · navigator · mission manager · survivor localiser · depth 
 **Ground station** (`http://<jetson-ip>:8080`): live 2D map (rooms/corridors shaded, arena grid labels, drone,
 path, entry/exit, survivor markers with grid box), live camera with detection boxes, mission state, timer vs 30 min,
 battery, survivor table. Buttons:
-- **START MISSION**: autonomous mission (PX4 Offboard)
+- **START MISSION**: autonomous mission through the maze (PX4 Offboard)
+- **RC RUN**: **you fly with the RC** (Position mode). Everything except autonomous navigation runs: 2D mapping,
+  position estimation sent to PX4, lidar compass, camera, survivor detection and grid tagging, timer. Nothing
+  commands the drone. Use it to test the estimation and mapping in a GPS-denied area (section 6a).
 - **ABORT / LAND**: lands where it is
 - **TAKE RC CONTROL**: switches the Pixhawk to **Position mode**, so the RC transmitter flies the drone
   (centred sticks = hold position). Autonomy stops; the GCS shows `MANUAL_RC`. Flipping the RC mode switch
@@ -180,6 +184,42 @@ During the 5-minute setup:
 7. Press **START MISSION**. Hands off – any input counts as manual intervention. In an emergency:
    **TAKE RC CONTROL** (pilot flies), **ABORT / LAND**, or the RC kill switch / **E-STOP**.
 
+## 6a. RC test flights with the estimation (RC RUN)
+
+Fly by hand in a GPS-denied area while the whole estimation runs, to check position hold, the map and survivor
+tagging before trusting the autonomy. In this mode the software never arms, takes off or steers.
+
+**Before the flight**
+1. PX4 parameters loaded ([`docs/px4_params.txt`](docs/px4_params.txt)): GPS off, flow + range on, external vision
+   on (`EKF2_EV_CTRL=9`), magnetometer off, RC switch **Position / Offboard / Land** + kill switch.
+2. Drone on the floor at the start point, **facing the +column direction** of the grid; props on; RC on; mode
+   switch on **Position**.
+3. Run `nidar` on the Jetson and open `http://<jetson-ip>:8080`.
+4. Wait until the GCS shows the **map** and the **camera**, and no `SLAM POSE LOST`.
+5. Check the estimation in a second terminal (`source ~/nidar/install/setup.bash`):
+   ```bash
+   ros2 topic echo /nidar/fusion/status      # vo_ok, vel_ok, range_ok, vision_ok, compass_ok: true
+   ros2 topic hz /mavros/vision_pose/pose     # ~30 Hz: PX4 is receiving the fused pose
+   ```
+   In QGroundControl the vehicle must show a **valid local position** (it will not arm in Position mode without one).
+   Carry the drone 1 m forward by hand: the GCS drone arrow and QGC's local position must both move forward.
+6. Press **RC RUN** on the GCS. The current position becomes the grid origin / entry point; the timer starts.
+
+**Flight**
+7. Arm and take off with the RC **in Position mode**, climb to ~1.2 m, centre the sticks.
+   - **Position hold test**: hands off for 30–60 s. Good: stays within ~10 cm, heading steady.
+   - **Spin test**: yaw slowly 360°. Good: no sideways drift, heading correct on the GCS afterwards.
+   - **Corridor test**: fly a corridor and back. Good: the GCS map stays crisp (walls don't double), the drone
+     arrow matches reality, the drone returns to the same map spot.
+   - **Survivor test**: fly past a dummy. Good: a red marker appears at the right place with the right grid box.
+8. Land with the RC. **ABORT / LAND** and **E-STOP** on the GCS also work during an RC run; the RC kill switch always does.
+
+**If something is wrong:** drifting hover → `EKF2_EV_DELAY` / flow quality (section 4, Troubleshooting);
+heading slowly rotating → `compass_ok`, `lidar_yaw` mounting; map doubles walls → lower speed, check
+`/scan_level` and the lidar mounting. Restart `nidar` to begin a new run (the GCS returns to IDLE).
+
+Only when RC runs are clean, try **START MISSION** (autonomous), first tethered (section 6b).
+
 ## 6b. First flights – step by step
 
 Never skip a step; stop at the first one that misbehaves. Details in [`docs/SETUP.md`](docs/SETUP.md) section 5.
@@ -187,7 +227,7 @@ Never skip a step; stop at the first one that misbehaves. Details in [`docs/SETU
 | # | Test | Pass when |
 |---|---|---|
 | 1 | **Bench, props off**: run `nidar`, carry the drone around a corridor mock-up | map builds, drone arrow moves the right way, QGC local position follows, all `/nidar/fusion/status` flags true, a person in front of the camera becomes a survivor marker |
-| 2 | **Hover by hand in Position mode** (with `nidar` running so PX4 gets the vision pose) | holds within ~10 cm and keeps heading for 1 min, hands off; tune `EKF2_EV_DELAY` here |
+| 2 | **RC RUN** (section 6a): hover by hand in Position mode, spin, fly a corridor | holds within ~10 cm and keeps heading for 1 min, hands off; map crisp; tune `EKF2_EV_DELAY` here |
 | 3 | **Tethered Offboard take-off** (`/nidar/flight/cmd` → `takeoff`, then `land`) | climbs to 1.2 m, holds still |
 | 4 | **Direction check** (tethered): small `/nidar/cmd_vel` forward / left / yaw | moves forward / left, spins on the spot without drifting, holds when commands stop |
 | 5 | **Takeover drill**: TAKE RC CONTROL button and RC switch → Position; ABORT / LAND | pilot gets the drone holding position; abort lands |
@@ -300,7 +340,7 @@ tools/fake_world.py         headless test harness (fake sensors + PX4)
 | `/nidar/survivors` | confirmed survivors (map position + grid box) |
 | `/nidar/mission_status` | state, timer, battery, progress |
 | `/nidar/fusion/status` | fusion health (JSON) |
-| `/nidar/cmd/start`, `/nidar/cmd/abort`, `/nidar/cmd/rc`, `/nidar/cmd/estop` | operator commands (`std_msgs/Empty`) |
+| `/nidar/cmd/start`, `/nidar/cmd/rc_run`, `/nidar/cmd/abort`, `/nidar/cmd/rc`, `/nidar/cmd/estop` | operator commands (`std_msgs/Empty`) |
 | `/scan_level` | gravity-levelled lidar scan (used by SLAM and the compass) |
 | `/vo/odom` | D455 visual odometry |
 | `/map`, `/scan` | SLAM map, lidar |

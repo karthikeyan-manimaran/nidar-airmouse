@@ -156,8 +156,9 @@ class FlightInterface(Node):
         if c == "takeoff" and self.state in ("STANDBY", "FAILED", "LANDED"):
             self.state, self.step, self.step_t = "ARMING", ("stream" if self.px4 else "mode"), self.now()
             self.future = None
-        elif c == "land" and self.state not in ("LANDING", "LANDED", "STANDBY", "DISCONNECTED"):
-            self.request_land()
+        elif c == "land" and self.state not in ("LANDING", "DISCONNECTED") and \
+                (self.fcu.armed or self.state not in ("LANDED", "STANDBY")):
+            self.request_land()          # also works during an RC run (pilot armed it, we are STANDBY)
         elif c == "kill":
             self.force_disarm()
         elif c == "manual":

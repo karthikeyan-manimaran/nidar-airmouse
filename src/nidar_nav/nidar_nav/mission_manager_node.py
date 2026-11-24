@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Mission state machine + exploration brain.
 
-IDLE --start--> TAKEOFF --> EXPLORE --> RETURN --> LAND --> DONE
+IDLE --start--> TAKEOFF --> EXPLORE --> RETURN --> LAND --> DONE   (autonomous)
+IDLE --rc_run-> RC_RUN   (the pilot flies with the RC; mapping, estimation, survivor
+                          detection/tagging all run, but nothing commands the drone)
                    any state --abort--> ABORTED (immediate LAND)
 
 EXPLORE repeatedly: pick the best frontier -> send goal to the navigator.
@@ -150,6 +152,7 @@ class MissionManager(Node):
         self.create_subscription(BatteryState, "/mavros/battery", self.on_batt, QOS_SENSOR)
         self.create_subscription(SurvivorArray, "/nidar/survivors", lambda m: setattr(self, "survivors", list(m.survivors)), QOS_LATCHED)
         self.create_subscription(Empty, "/nidar/cmd/start", self.on_start_cmd, QOS_RELIABLE)
+        self.create_subscription(Empty, "/nidar/cmd/rc_run", self.on_rc_run_cmd, QOS_RELIABLE)
         self.create_subscription(Empty, "/nidar/cmd/abort", self.on_abort_cmd, QOS_RELIABLE)
         self.create_subscription(Empty, "/nidar/cmd/estop", self.on_estop_cmd, QOS_RELIABLE)
         self.create_subscription(Empty, "/nidar/cmd/rc", self.on_rc_cmd, QOS_RELIABLE)
@@ -229,14 +232,13 @@ class MissionManager(Node):
         if m.percentage is not None and not math.isnan(m.percentage):
             self.batt_pct = m.percentage * 100.0 if m.percentage <= 1.5 else m.percentage
 
-    def on_start_cmd(self, _):
-        if self.state != "IDLE":
-            return
+    def set_origin_here(self, what: str):
+        """Launch pose -> grid origin + start/exit point + timer. Returns False if SLAM isn't ready."""
         pose = self.get_pose()
         if pose is None or self.map_msg is None:
-            self.detail = "START REFUSED: no SLAM pose/map yet"
+            self.detail = f"{what} REFUSED: no SLAM pose/map yet"
             self.get_logger().error(self.detail)
-            return
+            return False
         self.start_pose = pose
         self.grid.set_origin(*pose)
         ps = PoseStamped()
@@ -248,8 +250,21 @@ class MissionManager(Node):
         self.start_pub.publish(ps)
         self.t_takeoff = self.now()
         self.last_spin_xy = pose[:2]
+        return True
+
+    def on_start_cmd(self, _):
+        """START MISSION: fully autonomous."""
+        if self.state != "IDLE" or not self.set_origin_here("START"):
+            return
         self.flight_cmd("takeoff")
         self.set_state("TAKEOFF", "arming and climbing")
+
+    def on_rc_run_cmd(self, _):
+        """RC RUN: the pilot flies; everything except autonomous navigation runs."""
+        if self.state != "IDLE" or not self.set_origin_here("RC RUN"):
+            return
+        self.set_state("RC_RUN", "RC flight: pilot flies in Position mode - mapping, estimation, "
+                                 "survivor tagging live; autonomy off")
 
     def on_abort_cmd(self, _):
         if self.state in ("DONE", "ABORTED"):
@@ -273,7 +288,7 @@ class MissionManager(Node):
 
     # ---------------------------------------------------------- coverage
     def update_coverage(self):
-        if self.state not in ("EXPLORE", "RETURN") or self.map_msg is None:
+        if self.state not in ("EXPLORE", "RETURN", "RC_RUN") or self.map_msg is None:
             return
         pose = self.get_pose()
         if pose is None:
@@ -285,6 +300,14 @@ class MissionManager(Node):
     def tick(self):
         self.pose = self.get_pose()
         now = self.now()
+
+        if self.state == "RC_RUN":           # observe only: the pilot (and PX4 failsafes) are in charge
+            gm = self.gridmap()
+            if gm is not None:
+                self.explored_area = float(gm.free.sum()) * gm.res * gm.res
+            if not math.isnan(self.batt_pct) and self.batt_pct <= self.batt_ret:
+                self.detail = f"RC flight - LOW BATTERY {self.batt_pct:.0f}%: land now"
+            return
 
         # SLAM health
         if self.state in ("TAKEOFF", "EXPLORE", "RETURN"):

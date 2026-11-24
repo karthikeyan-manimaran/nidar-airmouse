@@ -79,7 +79,7 @@ Fix, in this order, if wrong: lidar orientation (`lidar_yaw`) → mount offsets 
 
 ## 5. Flight-test ladder (stop at the first step that misbehaves)
 
-0. **Position-mode hover by hand** (RC, no autonomy): with `nidar` running so PX4 gets the vision pose, hover in
+0. **RC RUN hover by hand** (RC, no autonomy): run `nidar`, press **RC RUN** on the GCS, hover in
    **Position** mode with sticks centred for 1 minute. It must stay within ~10 cm and keep its heading. Tune
    `EKF2_EV_DELAY` (README section 4) and PX4 position gains here until it does.
 1. **Tethered / net hover** (Offboard): `ros2 topic pub --once /nidar/flight/cmd std_msgs/String "{data: takeoff}"`;
