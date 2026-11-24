@@ -112,6 +112,29 @@ Do this in QGroundControl before the first autonomous flight. Full parameter lis
 Before any autonomy, the drone must hold position by hand in **Position mode** over the arena floor type. If PX4
 can't hold, the autonomy can't either.
 
+### Which PX4 flight mode? → **OFFBOARD** for the autonomous mission
+
+| Mode | Who flies | Use it for |
+|---|---|---|
+| **Offboard** | the Orin (this software) | **the whole autonomous mission**: take-off, maze navigation, scans, return. The only PX4 mode that follows a companion computer's setpoints. `nidar` switches to it automatically when you press START. |
+| **Position** (POSCTL) | RC pilot, PX4 holds position when sticks are centred | testing hover, and the **safety takeover** (the TAKE RC CONTROL button or the RC switch) |
+| **Land** | PX4 | abort, failsafes, end of mission (`nidar` uses it automatically) |
+| Hold / Return / Mission | – | **don't use**: Hold/Mission/Return need GPS waypoints or a home position and a known map |
+
+Do **not** pre-select Offboard on the RC: leave the RC switch in **Position** and press START; the software
+arms and switches to Offboard itself (PX4 refuses Offboard unless setpoints are already streaming, which the
+software handles). If anything looks wrong, flip the RC switch to Position (or press TAKE RC CONTROL) and the
+pilot has the drone, holding position.
+
+**RC transmitter setup** (QGC → Flight Modes): one 3-position switch = **Position / Offboard / Land**, plus a
+**kill switch** (`RC_MAP_KILL_SW`). Keep the transmitter on and in the pilot's hands for every flight.
+
+### Tune the vision delay once
+`EKF2_EV_DELAY` is the latency of the vision pose. Wrong delay = position hold that wobbles. With the drone in
+hand and everything running, rotate it sharply around the vertical axis a few times, then in a flight-review /
+PlotJuggler log compare `vehicle_visual_odometry` yaw with `sensor_combined` gyro: shift the delay until they line
+up (start at 60 ms). EKF2 needs vision at 30–50 Hz; `nidar_fusion` sends 30 Hz.
+
 ## 5. Running
 
 ```bash
@@ -122,13 +145,18 @@ nidar --fcu serial:///dev/ttyTHS0:921600   # different UART
 sudo nidar                              # also fine: fixes device permissions as root, runs ROS as your user
 ```
 
-What starts: MAVROS (PX4) · RPLidar · RealSense · rtabmap visual odometry · slam_toolbox · fusion ·
+What starts: MAVROS (PX4) · RPLidar · RealSense · rtabmap visual odometry · scan leveller · slam_toolbox · fusion ·
 flight interface · navigator · mission manager · survivor localiser · depth safety · web ground station.
 
 **Ground station** (`http://<jetson-ip>:8080`): live 2D map (rooms/corridors shaded, arena grid labels, drone,
 path, entry/exit, survivor markers with grid box), live camera with detection boxes, mission state, timer vs 30 min,
-battery, survivor table. Buttons: **START MISSION**, **ABORT / LAND**, **E-STOP** (motors off) – the only operator
-actions the rules allow.
+battery, survivor table. Buttons:
+- **START MISSION**: autonomous mission (PX4 Offboard)
+- **ABORT / LAND**: lands where it is
+- **TAKE RC CONTROL**: switches the Pixhawk to **Position mode**, so the RC transmitter flies the drone
+  (centred sticks = hold position). Autonomy stops; the GCS shows `MANUAL_RC`. Flipping the RC mode switch
+  out of Offboard does the same.
+- **E-STOP**: motors off immediately (the drone falls; last resort)
 
 **Mission flow** after START: take off to 1.2 m (OFFBOARD) → explore frontiers → scan rooms with the camera →
 tag survivors → return to the entry/exit when the map is complete, all 6 survivors are found, the time budget
@@ -150,23 +178,48 @@ During the 5-minute setup:
 
 ## 7. How it works
 
-### Sensor fusion (flying without GPS)
+### Sensor fusion (flying without GPS, without drift)
 ```
- D455 colour+depth ─► rtabmap RGB-D visual odometry ─► /vo/odom ──────────┐
- optical flow (CAN) ─► PX4 EKF2 ─► /mavros/local_position/velocity_body ───┤
- Pixhawk gyro ─────────────────────────────► /mavros/imu/data ─────────────┤  nidar_fusion (Kalman filter)
- rangefinder ─► /mavros/distance_sensor (outlier filter) ──────────────────┘   → TF odom→base_link
- RPLidar S3 ─► slam_toolbox (scan matching) ───────────────────────────────►    TF map→odom (drift removed)
-                                                                                     │
-          map→base_link (SLAM-corrected) ─► /mavros/vision_pose/pose ─► PX4 EKF2 ◄───┘
-          PX4 fuses vision + flow + range + IMU  ⇒  stable position hold
+ D455 colour+depth ─► rtabmap RGB-D visual odometry ─► /vo/odom ──────────────┐
+ optical flow (CAN) ─► PX4 EKF2 ─► /mavros/local_position/velocity_body ───────┤
+ Pixhawk gyro ─────────────────────────────► /mavros/imu/data ─────────────────┤  nidar_fusion
+ rangefinder ─► /mavros/distance_sensor (outlier filter) ──────────────────────┤  (8-state Kalman filter:
+ RPLidar ─► scan_leveler (roll/pitch) ─► /scan_level ─► LIDAR COMPASS ─────────┘   pos, vel, yaw, gyro bias)
+                                         │                                          → TF odom→base_link
+                                         └─► slam_toolbox (scan matching) ────────►  TF map→odom (drift removed)
+                                                                                         │
+          map→base_link (SLAM-corrected) ─► /mavros/vision_pose/pose (30 Hz) ─► PX4 EKF2 ◄┘
+          PX4 fuses vision + flow + range + IMU  ⇒  position estimate as good as GPS, indoors
 ```
-- Visual odometry is applied as increments, so a VO reset/restart never makes the estimate jump.
-- Flow velocity cross-checks VO (steps that disagree by > 0.6 m/s are rejected) and carries the estimate
-  through VO dropouts.
-- Height uses the rangefinder through an outlier filter: a jump > 0.5 m is ignored unless 35 readings agree.
-- When the drone is stopped, the flight interface sends PX4 a **position setpoint** at the current spot (PX4 holds
-  it on the fused estimate) instead of zero velocity (which drifts).
+What removes each kind of drift:
+
+| Error source | Fix |
+|---|---|
+| **Yaw drift** (gyro bias, VO yaw drift) | **Lidar compass**: maze walls are axis-aligned, so the dominant wall direction in every scan gives an *absolute* heading (mod 90°, resolved by the gyro). Yaw error stays bounded instead of growing. |
+| Gyro bias | Estimated online: VO yaw change vs integrated gyro (only while turning slowly, so VO scale error can't corrupt it) + the compass |
+| Position drift of VO / flow | lidar SLAM `map→odom` correction; the corrected pose goes to PX4 |
+| VO jumps / resets / lost tracking | VO applied as increments only; steps disagreeing with flow by > 0.6 m/s rejected; flow carries the estimate through dropouts |
+| Tilted lidar while accelerating | `scan_leveler` projects every beam with the Pixhawk roll/pitch into the level plane and removes floor/ceiling hits, so SLAM walls stay sharp |
+| Rangefinder spikes | outlier filter (jump > 0.5 m ignored unless 35 readings agree) |
+| Compass errors | skipped when the scan has no clear wall direction, when it disagrees with the gyro by > 8°, or while turning fast (a scan taken mid-spin is skewed) |
+
+Measured in the fake-world harness with a **0.5°/s biased gyro** and VO with 1 % yaw scale error:
+heading drift of the fused odometry **24.9° without the compass → 2.2° with it**. In the unit test with a 1°/s
+gyro bias and even a broken VO (1°/s yaw drift), the compass keeps yaw within **0.3°**.
+
+### Position hold – also during spins
+Every setpoint sent to PX4 (20 Hz, Offboard) is a **position target + velocity feed-forward + yaw target**
+(PX4 supports position with velocity feed-forward in Offboard). The position target – the "carrot" – moves with
+the navigator's velocity command and is leashed 0.30 m to the drone:
+
+| Situation | Carrot | Result |
+|---|---|---|
+| flying a corridor | slides ahead with the commanded velocity | tight tracking, velocity errors never add up to drift |
+| stopped | stands still | hard position hold |
+| **360° room scan** | **stands still, only the yaw target turns** | **position held during the spin** |
+| blocked / lagging | held within 0.30 m of the drone | no wind-up, no lunge when free again |
+
+Heading is also a target angle (not a rate), so PX4 holds yaw firmly too.
 
 Based on ideas from [nickrehm/AutoQuad](https://github.com/nickrehm/AutoQuad). AutoQuad's odometry came from a
 T265 tracking camera; the D455 has no on-board odometry, so visual odometry runs on the Orin with rtabmap. Its
@@ -205,7 +258,9 @@ src/nidar_nav/
   config/nidar.yaml         all tunables
   config/slam_toolbox.yaml  SLAM settings
   launch/bringup.launch.py  everything (mavros, sensors, vo, autonomy)
-  nidar_nav/fusion*.py      sensor fusion + vision bridge to PX4
+  nidar_nav/fusion*.py      sensor fusion (8-state KF) + vision bridge to PX4
+  nidar_nav/lidar_compass.py, scan_leveler_node.py   absolute yaw from walls, tilt-levelled scans
+  nidar_nav/setpoint.py     carrot (position + velocity feed-forward + yaw) setpoints
   nidar_nav/flight_interface_node.py   PX4 OFFBOARD take-off/land, velocity + position-hold setpoints
   nidar_nav/navigator_node.py, planner.py, costmap.py, reactive.py
   nidar_nav/mission_manager_node.py, frontier.py, coverage.py
@@ -223,7 +278,8 @@ tools/fake_world.py         headless test harness (fake sensors + PX4)
 | `/nidar/survivors` | confirmed survivors (map position + grid box) |
 | `/nidar/mission_status` | state, timer, battery, progress |
 | `/nidar/fusion/status` | fusion health (JSON) |
-| `/nidar/cmd/start`, `/nidar/cmd/abort`, `/nidar/cmd/estop` | operator commands (`std_msgs/Empty`) |
+| `/nidar/cmd/start`, `/nidar/cmd/abort`, `/nidar/cmd/rc`, `/nidar/cmd/estop` | operator commands (`std_msgs/Empty`) |
+| `/scan_level` | gravity-levelled lidar scan (used by SLAM and the compass) |
 | `/vo/odom` | D455 visual odometry |
 | `/map`, `/scan` | SLAM map, lidar |
 
@@ -241,6 +297,9 @@ Most important:
 | `nidar_mission.camera_range` | 3.5 m | how far your YOLO reliably detects |
 | `nidar_survivors.target_labels` | `[""]` (all) | YOLO class names that are survivors |
 | `nidar_fusion.range_topic` | `/mavros/distance_sensor/rangefinder_pub` | check with `ros2 topic list \| grep distance` |
+| `nidar_fusion.compass_enable` | true | lidar compass (absolute yaw) |
+| `nidar_flight.control_mode` | carrot | carrot setpoints (`velocity` = old behaviour) |
+| `nidar_flight.manual_mode` | POSCTL | PX4 mode for TAKE RC CONTROL |
 | `nidar_gcs.port` | 8080 | ground-station port |
 
 Sensor mounting offsets (lidar/camera position and lidar yaw) are launch arguments in
@@ -250,18 +309,19 @@ Sensor mounting offsets (lidar/camera position and lidar yaw) are launch argumen
 
 On the laptop (Ubuntu 22.04 + ROS 2 Humble works too):
 ```bash
-cd ~/nidar/src/nidar_nav && python3 -m pytest test -q          # 30 tests, no ROS needed
+cd ~/nidar/src/nidar_nav && python3 -m pytest test -q          # 37 tests, no ROS needed
 ```
 Full-mission dry run with fake sensors (real nodes, simulated lidar/VO/flow/PX4):
 ```bash
 cd ~/nidar && source /opt/ros/humble/setup.bash && colcon build && source install/setup.bash
 python3 tools/fake_world.py --cells 5 --fusion &               # fake world
-for n in fusion navigator mission_manager survivor_localizer depth_safety gcs_server; do
+for n in scan_leveler fusion navigator mission_manager survivor_localizer depth_safety gcs_server; do
   ros2 run nidar_nav $n --ros-args --params-file src/nidar_nav/config/nidar.yaml & done
 # open http://localhost:8080 and press START
 ```
-Result in a 5×5 maze (VO with 2 % scale error, yaw drift and dropouts, noisy flow, rangefinder spikes):
-3/3 survivors in the correct grid boxes, returned and landed, 0 collisions, localisation error 3 cm mean / 10 cm max.
+Result in a 5×5 maze (VO with 2 % scale error, yaw drift and dropouts, gyro with 0.5°/s bias, noisy flow,
+rangefinder spikes): 3/3 survivors in the correct grid boxes, returned and landed, 0 collisions, localisation
+error 3 cm mean / 10 cm max, fused heading drift 2.2° max (24.9° with the compass switched off).
 
 ## 10. Troubleshooting
 
@@ -277,15 +337,19 @@ Result in a 5×5 maze (VO with 2 % scale error, yaw drift and dropouts, noisy fl
 | `Address already in use` (port 8080) | an old run is still alive: `pkill -f gcs_server` or change `nidar_gcs.port` |
 | GCS shows "waiting for SLAM map" | lidar not publishing `/scan`, or wrong `lidar_port` |
 | `vo_ok: false` in fusion status | camera sees blank walls / is blocked; check `/vo/odom` rate |
-| Drone drifts in hover | check PX4 EV fusion (`EKF2_EV_CTRL`), flow quality, and `/nidar/fusion/status` → `vision_ok` |
+| Drone drifts in hover | check PX4 EV fusion (`EKF2_EV_CTRL`), `EKF2_EV_DELAY`, flow quality, and `/nidar/fusion/status` → `vision_ok` |
+| Hover wobbles / oscillates | `EKF2_EV_DELAY` wrong (see section 4), or PX4 position gains too high (`MPC_XY_P`) |
+| Heading slowly rotates | `/nidar/fusion/status` → `compass_ok` must be true in the maze; check `lidar_yaw` mounting offset |
+| `compass_axis_learnt: false` | the lidar sees no straight walls at start (open area); it learns as soon as it does |
 
 More detail (mounting, bench test, flight-test ladder): [`docs/SETUP.md`](docs/SETUP.md).
 
 ## 11. Status and known risks
 
-**Verified:** algorithms (unit tests), node wiring and the full mission with fusion on simulated sensors
-(ROS 2 Humble), PX4 OFFBOARD take-off / position-hold setpoint sequence against a mock PX4, the `nidar` launcher
-(build, device checks, URL).
+**Verified:** algorithms (unit tests), node wiring and the full mission with fusion + lidar compass on simulated
+sensors (ROS 2 Humble), against a mock PX4: Offboard take-off, carrot setpoints (position held fixed during a 4 s
+spin while only the yaw target turned), and the RC takeover (switch to Position mode, setpoints stop), plus the
+`nidar` launcher (build, device checks, URL).
 
 **Not yet verified – needs the real drone:** visual odometry quality on the arena walls, PX4 external-vision fusion
 on your firmware, MAVROS topic names on your setup, sensor driver arguments on Foxy, YOLO latency, all tuning.

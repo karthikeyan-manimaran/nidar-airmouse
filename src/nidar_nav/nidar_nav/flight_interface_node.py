@@ -3,14 +3,19 @@
 
 * odom  : /mavros/local_position/odom (PX4 EKF2: flow + range + external vision)
           -> altitude, hold pose  (odom->base_link TF comes from nidar_fusion)
-* cmd   : /nidar/cmd_vel (body-frame velocity + yaw rate) -> setpoint_raw/local
-          at a fixed rate, altitude held by a P-loop on vz.
-          Zero / stale command -> POSITION HOLD: a PX4 position setpoint at the
-          pose captured when the drone stopped (PX4 holds it using the fused
-          vision + flow estimate; much tighter than zero-velocity hover).
-* flight: /nidar/flight/cmd  "takeoff" | "land" | "hold" | "kill"
+* cmd   : /nidar/cmd_vel (body-frame velocity + yaw rate) -> setpoint_raw/local, 20 Hz.
+          control_mode "carrot" (default): EVERY setpoint is a PX4 POSITION target
+          plus the commanded velocity as feed-forward plus a YAW target.  The
+          position target ("carrot") moves with the commanded velocity and is
+          leashed to the drone, so:  moving -> tight tracking;  stopped -> hard
+          position hold;  spinning in place -> position still held, only the yaw
+          target turns.  Velocity errors never integrate into position drift.
+          control_mode "velocity": legacy velocity + hold-when-stopped.
+* flight: /nidar/flight/cmd  "takeoff" | "land" | "kill" | "manual"
+          "manual" = hand over to the RC pilot: PX4 POSITION mode (sticks fly,
+          PX4 holds position when sticks are centred); setpoints stop.
           /nidar/flight/status  DISCONNECTED STANDBY ARMING TAKING_OFF AIRBORNE
-                                LANDING LANDED MANUAL_OVERRIDE FAILED
+                                LANDING LANDED MANUAL_RC MANUAL_OVERRIDE FAILED
 
 Watchdogs: a stale velocity command becomes zero velocity (hover); a stale
 odometry stream makes the node stop commanding and request LAND.
@@ -27,6 +32,7 @@ from rclpy.node import Node
 from std_msgs.msg import Float32, String
 
 from .ros_util import QOS_RELIABLE, QOS_SENSOR, yaw_from_quat
+from .setpoint import Carrot
 
 # type_mask: ignore position, acceleration, yaw  -> use velocity + yaw rate
 MASK_VEL_YAWRATE = (PositionTarget.IGNORE_PX | PositionTarget.IGNORE_PY | PositionTarget.IGNORE_PZ |
@@ -37,6 +43,9 @@ MASK_POS_YAW = (PositionTarget.IGNORE_VX | PositionTarget.IGNORE_VY | PositionTa
                 PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ |
                 PositionTarget.IGNORE_YAW_RATE)
 FRAME_LOCAL_NED = 1
+# type_mask: position + velocity feed-forward + yaw (carrot)
+MASK_POS_VEL_YAW = (PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ |
+                    PositionTarget.IGNORE_YAW_RATE)
 
 
 class FlightInterface(Node):
@@ -48,6 +57,10 @@ class FlightInterface(Node):
         self.declare_parameter("max_vz", 0.35)
         self.declare_parameter("setpoint_rate", 20.0)
         self.declare_parameter("cmd_timeout", 0.5)
+        self.declare_parameter("control_mode", "carrot")  # carrot | velocity
+        self.declare_parameter("carrot_leash", 0.30)      # m: max distance of the position target from the drone
+        self.declare_parameter("carrot_yaw_leash", 0.6)   # rad
+        self.declare_parameter("manual_mode", "POSCTL")   # PX4 mode for RC takeover (Position mode)
         self.declare_parameter("position_hold", True)   # hold with position setpoints when stopped
         self.declare_parameter("hold_v", 0.04)          # |v| below this (m/s) counts as "stopped"
         self.declare_parameter("hold_wz", 0.05)         # rad/s
@@ -81,6 +94,10 @@ class FlightInterface(Node):
         self.land_mode = g("land_mode").value or ("AUTO.LAND" if self.px4 else "LAND")
         self.takeoff_vz = g("takeoff_vz").value
         self.stream_time = g("stream_time").value
+        self.carrot_mode = str(g("control_mode").value).lower() == "carrot"
+        self.carrot = Carrot(g("carrot_leash").value, g("carrot_yaw_leash").value)
+        self.manual_mode = g("manual_mode").value or ("POSCTL" if self.px4 else "LOITER")
+        self.last_sp_t = None
         self.frame = int(g("coordinate_frame").value)
         self.odom_frame = g("odom_frame").value
         self.base_frame = g("base_frame").value
@@ -143,8 +160,19 @@ class FlightInterface(Node):
             self.request_land()
         elif c == "kill":
             self.force_disarm()
+        elif c == "manual":
+            self.request_manual()
 
     # -------------------------------------------------------------- helpers
+    def request_manual(self):
+        """Hand over to the RC pilot (PX4 Position mode). Retried in tick() until the FCU confirms."""
+        self.state = "MANUAL_RC"
+        self.step_t = self.now()
+        req = SetMode.Request()
+        req.custom_mode = self.manual_mode
+        self.mode_cli.call_async(req)
+        self.get_logger().warn(f"RC TAKEOVER: switching to {self.manual_mode} - RC sticks now fly the drone")
+
     def request_land(self):
         self.state = "LANDING"
         self.step_t = self.now()
@@ -200,6 +228,11 @@ class FlightInterface(Node):
                 self.request_land()
                 return
             self.send_setpoint(now)
+            return
+
+        if self.state == "MANUAL_RC":
+            if self.fcu.mode != self.manual_mode and now - self.step_t > 1.0 and self.fcu.armed:
+                self.request_manual()                      # retry until PX4 accepts
             return
 
         if self.state == "LANDING":
@@ -261,6 +294,8 @@ class FlightInterface(Node):
         elif self.step == "climb":
             if self.alt >= 0.9 * self.target_alt:
                 self.state, self.step = "AIRBORNE", None
+                if self.local is not None:
+                    self.carrot.reset(*self.local)
                 self.get_logger().info(f"airborne at {self.alt:.2f} m")
 
     def send_setpoint(self, now, climb=False):
@@ -275,6 +310,25 @@ class FlightInterface(Node):
             vx = vy = wz = 0.0                   # straight up until at height
         if self.alt > self.max_alt:
             vz = -self.max_vz
+
+        # ---- carrot: position + velocity feed-forward + yaw target, every cycle
+        if self.carrot_mode and not taking_off and self.local is not None:
+            dt = 0.05 if self.last_sp_t is None else now - self.last_sp_t
+            self.last_sp_t = now
+            lx, ly, lyaw = self.local
+            c, s = math.cos(lyaw), math.sin(lyaw)
+            vwx, vwy = c * vx - s * vy, s * vx + c * vy             # body -> PX4 local (ENU)
+            px, py, pyaw = self.carrot.step(dt, vwx, vwy, wz, lx, ly, lyaw)
+            sp = PositionTarget()
+            sp.header.stamp = self.get_clock().now().to_msg()
+            sp.coordinate_frame = FRAME_LOCAL_NED                   # mavros converts ENU -> NED
+            sp.type_mask = MASK_POS_VEL_YAW
+            sp.position.x, sp.position.y = float(px), float(py)
+            sp.position.z = float(min(self.target_alt, self.max_alt))
+            sp.velocity.x, sp.velocity.y, sp.velocity.z = float(vwx), float(vwy), 0.0
+            sp.yaw = float(pyaw)
+            self.sp_pub.publish(sp)
+            return
 
         # ---- position hold when stopped (or when the autonomy went quiet)
         stopped = math.hypot(vx, vy) < self.hold_v and abs(wz) < self.hold_wz

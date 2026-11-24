@@ -152,6 +152,7 @@ class MissionManager(Node):
         self.create_subscription(Empty, "/nidar/cmd/start", self.on_start_cmd, QOS_RELIABLE)
         self.create_subscription(Empty, "/nidar/cmd/abort", self.on_abort_cmd, QOS_RELIABLE)
         self.create_subscription(Empty, "/nidar/cmd/estop", self.on_estop_cmd, QOS_RELIABLE)
+        self.create_subscription(Empty, "/nidar/cmd/rc", self.on_rc_cmd, QOS_RELIABLE)
 
         self.goal_pub = self.create_publisher(PoseStamped, "/nidar/nav/goal", QOS_RELIABLE)
         self.navcmd_pub = self.create_publisher(String, "/nidar/nav/cmd", QOS_RELIABLE)
@@ -257,6 +258,14 @@ class MissionManager(Node):
         self.flight_cmd("land")
         self.set_state("ABORTED", "operator abort -> landing")
 
+    def on_rc_cmd(self, _):
+        """Operator hands the drone to the RC pilot (PX4 Position mode). Autonomy stops for good."""
+        if self.state in ("DONE", "MANUAL_RC"):
+            return
+        self.nav_cmd("stop")
+        self.flight_cmd("manual")
+        self.set_state("MANUAL_RC", "RC pilot in control (PX4 Position mode) - autonomy stopped")
+
     def on_estop_cmd(self, _):
         self.nav_cmd("stop")
         self.flight_cmd("kill")
@@ -289,7 +298,7 @@ class MissionManager(Node):
         # global failsafes (airborne states)
         if self.state in ("TAKEOFF", "EXPLORE", "RETURN") and self.pose is not None:
             if self.flight_status == "MANUAL_OVERRIDE":
-                self.set_state("ABORTED", "pilot took over (left OFFBOARD)")
+                self.set_state("MANUAL_RC", "pilot took over with the RC mode switch (left OFFBOARD)")
                 return
             if self.fence_breached():
                 self.fail_safe("geofence breach")

@@ -6,6 +6,8 @@ rangefinder  ->  odom->base_link,  and  SLAM pose -> PX4 (external vision).
    flow (CAN) -> PX4 EKF2 -> /mavros/local_position/velocity_body -> FusionEKF -> TF odom->base_link
                   Pixhawk IMU -> /mavros/imu/data (yaw rate) ----'       |          /nidar/odom
         rangefinder -> /mavros/distance_sensor/... (AutoQuad filter) ---'
+   RPLidar -> /scan_level -> lidar compass (maze walls are axis-aligned) -> absolute yaw
+                                (bounds yaw drift, calibrates the gyro bias together with VO)
    RPLidar -> slam_toolbox -> TF map->odom   (removes the drift of everything above)
 
    vision bridge: TF map->base_link (+ fused height) -> /mavros/vision_pose/pose (30 Hz)
@@ -17,6 +19,7 @@ It is only used to cross-check VO and to bridge VO dropouts, so the loop gain is
 import json
 import math
 
+import numpy as np
 import rclpy
 import tf2_ros
 from geometry_msgs.msg import PoseStamped, TransformStamped, TwistStamped
@@ -24,11 +27,13 @@ from nav_msgs.msg import Odometry
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import Imu, Range
+from sensor_msgs.msg import Imu, LaserScan, Range
 from std_msgs.msg import String
 
 from .fusion import FusionEKF, FusionParams
-from .ros_util import QOS_RELIABLE, QOS_SENSOR, quat_from_yaw, stamp_to_sec, yaw_from_quat
+from .lidar_compass import LidarCompass, dominant_axis
+from .ros_util import (QOS_RELIABLE, QOS_SENSOR, quat_from_yaw, stamp_to_sec, transform_to_matrix,
+                       yaw_from_quat)
 
 
 class FusionNode(Node):
@@ -52,12 +57,22 @@ class FusionNode(Node):
         d("r_vo_pos", 0.03)
         d("r_vel", 0.12)
         d("vo_vel_gate", 0.6)
+        d("compass_enable", True)               # lidar compass: absolute yaw from axis-aligned maze walls
+        d("compass_topic", "/scan_level")
+        d("compass_min_strength", 0.55)
+        d("compass_gate_deg", 8.0)
+        d("compass_noise_deg", 2.0)
+        d("compass_max_rate", 0.25)             # rad/s: skip compass while turning fast (scan skew + latency)
         g = lambda n: self.get_parameter(n).value
         self.odom_frame, self.base_frame, self.map_frame = g("odom_frame"), g("base_frame"), g("map_frame")
         self.send_vision = g("send_vision")
         self.map_tf_timeout = g("map_tf_timeout")
         self.use_flow = g("use_flow_velocity")
-        self.ekf = FusionEKF(FusionParams(r_vo_pos=g("r_vo_pos"), r_vel=g("r_vel"), vo_vel_gate=g("vo_vel_gate")))
+        self.ekf = FusionEKF(FusionParams(r_vo_pos=g("r_vo_pos"), r_vel=g("r_vel"), vo_vel_gate=g("vo_vel_gate"),
+                                          r_compass=math.radians(g("compass_noise_deg"))))
+        self.compass = LidarCompass(min_strength=g("compass_min_strength"), gate_deg=g("compass_gate_deg"))
+        self.laser_T = None
+        self.compass_max_rate = g("compass_max_rate")
         self.last_range_t = -1e9
         self.vision_sent = 0
         self.vision_ok = False
@@ -71,6 +86,8 @@ class FusionNode(Node):
         self.create_subscription(Imu, g("imu_topic"), self.on_imu, QOS_SENSOR)
         self.create_subscription(Range, g("range_topic"), self.on_range, QOS_SENSOR)
         self.create_subscription(PoseStamped, g("px4_pose_topic"), self.on_px4_pose, QOS_SENSOR)
+        if g("compass_enable"):
+            self.create_subscription(LaserScan, g("compass_topic"), self.on_scan, QOS_SENSOR)
         self.odom_pub = self.create_publisher(Odometry, "/nidar/odom", QOS_SENSOR)
         self.status_pub = self.create_publisher(String, "/nidar/fusion/status", QOS_RELIABLE)
         self.vision_pub = self.create_publisher(PoseStamped, g("vision_topic"), QOS_RELIABLE)
@@ -101,6 +118,28 @@ class FusionNode(Node):
     def on_range(self, m: Range):
         if self.ekf.update_range(self.now(), m.range):
             self.last_range_t = self.now()
+
+    def on_scan(self, m: LaserScan):
+        """Lidar compass: dominant wall direction -> absolute yaw (mod 90 deg)."""
+        if self.laser_T is None:
+            try:
+                self.laser_T = transform_to_matrix(
+                    self.tf_buffer.lookup_transform(self.base_frame, m.header.frame_id, Time()))
+            except Exception:
+                return
+        if self.ekf.gyro_z is not None and abs(self.ekf.gyro_z - self.ekf.gyro_bias) > self.compass_max_rate:
+            return                                # a scan taken mid-spin is skewed: gyro carries yaw here
+        r = np.asarray(m.ranges, dtype=np.float64)
+        a = m.angle_min + np.arange(r.size) * m.angle_increment
+        ok = np.isfinite(r) & (r > max(m.range_min, 0.15)) & (r < 8.0)
+        if ok.sum() < 60:
+            return
+        pts = np.stack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok]), np.zeros(ok.sum()), np.ones(ok.sum())])
+        pb = (self.laser_T @ pts)[:2].T                       # scan order preserved
+        theta, strength, _ = dominant_axis(pb)
+        y = self.compass.measure(theta, strength, self.ekf.yaw)
+        if y is not None:
+            self.ekf.update_yaw_absolute(self.now(), y)
 
     def on_px4_pose(self, m: PoseStamped):
         # height fallback only when no rangefinder topic arrives (EKF2 height = range anyway)
@@ -158,7 +197,7 @@ class FusionNode(Node):
 
     def publish_status(self):
         h = self.ekf.health(self.now())
-        h.update(vision_ok=self.vision_ok, vo_lost=self.ekf.vo_lost_count, vo_rejected=self.ekf.vo_rejects,
+        h.update(compass_axis_learnt=self.compass.axis is not None, vision_ok=self.vision_ok, vo_lost=self.ekf.vo_lost_count, vo_rejected=self.ekf.vo_rejects,
                  range_ok=self.now() - self.last_range_t < 1.0, z=round(float(self.ekf.pos[2]), 2))
         self.status_pub.publish(String(data=json.dumps(h)))
         if not h["ok"]:

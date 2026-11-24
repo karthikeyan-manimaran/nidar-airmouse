@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "flight_interface = nidar_nav.flight_interface_node:main",
             "fusion = nidar_nav.fusion_node:main",
+            "scan_leveler = nidar_nav.scan_leveler_node:main",
             "navigator = nidar_nav.navigator_node:main",
             "mission_manager = nidar_nav.mission_manager_node:main",
             "survivor_localizer = nidar_nav.survivor_localizer_node:main",

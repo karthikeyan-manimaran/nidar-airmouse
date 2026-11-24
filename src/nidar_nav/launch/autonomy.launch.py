@@ -25,6 +25,7 @@ def generate_launch_description():
         Node(package="slam_toolbox", executable="async_slam_toolbox_node", name="slam_toolbox",
              output="screen", parameters=[slam_cfg]),
 
+        n("scan_leveler", "nidar_scan_leveler"),
         n("fusion", "nidar_fusion"),
         n("flight_interface", "nidar_flight"),
         n("depth_safety", "nidar_depth_safety"),

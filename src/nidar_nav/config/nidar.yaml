@@ -37,6 +37,11 @@ nidar_fusion:
     r_vo_pos: 0.03
     r_vel: 0.12
     vo_vel_gate: 0.6         # reject VO steps that disagree with flow by more than this (m/s)
+    compass_enable: true     # LIDAR COMPASS: absolute yaw from axis-aligned maze walls (no yaw drift)
+    compass_min_strength: 0.55
+    compass_gate_deg: 8.0
+    compass_noise_deg: 2.0
+    compass_max_rate: 0.25   # rad/s - no compass updates while spinning (skewed scans)
 
 # ---- MAVROS / Pixhawk bridge ----------------------------------------------
 nidar_flight:
@@ -48,7 +53,10 @@ nidar_flight:
     autopilot: px4          # px4 | ardupilot   (px4: OFFBOARD + AUTO.LAND; take-off = OFFBOARD velocity climb)
     takeoff_vz: 0.5         # climb speed during take-off (m/s)
     coordinate_frame: 8     # MAV_FRAME_BODY_NED  (try 9 BODY_OFFSET_NED if your FCU rejects 8)
-    position_hold: true     # when stopped, hold a PX4 position setpoint (uses the fused EV+flow estimate)
+    control_mode: carrot    # carrot = position target + velocity feed-forward + yaw target (holds during spins)
+    carrot_leash: 0.30      # m
+    manual_mode: POSCTL     # PX4 mode used by the TAKE RC CONTROL button
+    position_hold: true     # (velocity mode only) hold a PX4 position setpoint when stopped
     hold_v: 0.04
 
 # ---- navigator --------------------------------------------------------------

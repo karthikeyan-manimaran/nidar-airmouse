@@ -227,7 +227,8 @@ class FakeWorld(Node):
         self.vel_pub.publish(tw)
         imu = Imu()
         imu.header.stamp = stamp
-        imu.angular_velocity.z = self.wz + self.rng.normal(0, 0.01)
+        imu.angular_velocity.z = self.wz + math.radians(0.5) + self.rng.normal(0, 0.01)   # biased gyro
+        imu.orientation.w = 1.0
         self.imu_pub.publish(imu)
         r = Range()
         r.header.stamp = stamp
@@ -243,6 +244,9 @@ class FakeWorld(Node):
         ox, oy = o.transform.translation.x, o.transform.translation.y
         q = o.transform.rotation
         oyaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        if self.state == "AIRBORNE":      # heading drift of the fusion itself (before SLAM correction)
+            self.odom_yaw_err = max(getattr(self, "odom_yaw_err", 0.0),
+                                    abs((oyaw - self.yaw + math.pi) % (2 * math.pi) - math.pi))
         tx, ty = self.x + self.rng.normal(0, 0.02), self.y + self.rng.normal(0, 0.02)
         tyaw = self.yaw + self.rng.normal(0, 0.005)
         dyaw = tyaw - oyaw
@@ -350,6 +354,7 @@ class FakeWorld(Node):
                                f"collisions={self.collisions} min_wall={self.min_wall:.2f}m "
                                f"home_dist={math.hypot(self.x - self.start[0], self.y - self.start[1]):.2f}m"
                                + (f" loc_err_mean={self.err_sum / max(1, self.err_n):.3f}m loc_err_max={self.err_max:.3f}m"
+                                  f" odom_yaw_drift_max={math.degrees(getattr(self, 'odom_yaw_err', 0.0)):.2f}deg"
                                   if self.fusion else ""))
 
 
