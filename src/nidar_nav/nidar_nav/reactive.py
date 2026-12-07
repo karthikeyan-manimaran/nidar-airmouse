@@ -17,7 +17,7 @@ import numpy as np
 
 @dataclass
 class ReactiveParams:
-    r_swept: float = 0.39        # circumscribed radius of frame+props (m): X500 V2 + 10" = 0.377
+    r_swept: float = 0.44        # drone bubble (m): X500 V2 + 10" props reach 0.377, + 6 cm margin
     stop_margin: float = 0.10    # keep this much free space when stopped
     k_brake: float = 1.5         # allowed speed = k * (free_distance - margin)
     rep_dist: float = 0.25       # repulsion starts at this clearance from the circle

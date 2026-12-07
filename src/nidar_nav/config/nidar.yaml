@@ -29,9 +29,9 @@
     #   1 m corridor, centred: 0.196 m to each wall aligned, 0.123 m while spinning
     r_hard: 0.34            # drone CENTRE never planned closer than this to a wall (> 0.304 aligned reach)
     # ---- SAFETY BUBBLE (obstacle avoidance, shown on the GCS map) ------------------
-    bubble_radius: 0.39     # inner bubble = the drone itself: prop tips 0.377 m + 1 cm. Obstacle inside = prop strike
+    bubble_radius: 0.44     # inner bubble = the drone itself: prop tips 0.377 m + 6 cm margin. Obstacle inside = too close
     bubble_margin: 0.25     # outer bubble = keep-out zone: drone brakes to stop before anything enters it,
-                            #   and is pushed away if something does (outer radius = 0.39 + 0.25 = 0.64 m)
+                            #   and is pushed away if something does (outer radius = 0.44 + 0.25 = 0.69 m)
     self_filter: 0.25       # lidar returns closer than this are the drone's own frame/legs/cables - ignored
     plan_factor: 2          # planning grid = slam resolution(0.05) * 2 = 0.10 m
 

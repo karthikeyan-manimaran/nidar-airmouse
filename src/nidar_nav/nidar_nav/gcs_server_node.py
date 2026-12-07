@@ -108,7 +108,7 @@ class GcsServer(Node):
         d("video_width", 424)
         d("video_fps", 8.0)
         d("jpeg_quality", 50)
-        d("bubble_radius", 0.39)   # drone bubble (prop circle)
+        d("bubble_radius", 0.44)   # drone bubble (prop circle)
         d("bubble_margin", 0.25)   # keep-out margin
         d("self_filter", 0.25)
         d("scan_topic", "/scan_level")

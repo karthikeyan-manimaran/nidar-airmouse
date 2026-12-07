@@ -75,7 +75,7 @@ class SquareTest(Node):
         d("lidar_yaw", math.pi) # rad: S3 triangle -> drone nose means /scan +x points BACKWARDS (see sensors.launch.py)
         d("self_filter", 0.40)  # m, avoidance ignores returns inside the drone's own radius (legs, floor near
                                 #    the ground, own arms); anything that close would already be a prop strike
-        d("r_swept", 0.39)      # m, prop circle: X500 V2 + 10" props reach 0.377 m
+        d("r_swept", 0.44)      # m, drone bubble: X500 V2 + 10" props reach 0.377 m, + 6 cm margin
         d("stop_margin", 0.25)  # m, stop this far before an obstacle (from the prop circle)
         d("rep_dist", 0.35)     # m, repulsion starts at this clearance from the prop circle
         d("rep_speed", 0.25)    # m/s, max push-away speed

@@ -55,7 +55,7 @@ class Navigator(Node):
         d("depth_stop_enable", True)
         d("stuck_time", 5.0)
         d("stuck_dist", 0.10)
-        d("bubble_radius", 0.39)          # drone bubble (prop circle), see nidar.yaml
+        d("bubble_radius", 0.44)          # drone bubble (prop circle), see nidar.yaml
         d("bubble_margin", 0.25)          # keep-out margin around it
         d("self_filter", 0.25)            # ignore lidar returns closer than this (own frame)
         d("scan_range_max", 1.5)          # only use returns within this range for reaction
