@@ -1,0 +1,14 @@
+# Override for mapping WITHOUT odometry (no D455 visual odometry, no optical flow):
+# odom->base_link then barely moves, and slam_toolbox's default travel thresholds
+# (8 cm / 0.08 rad of ODOMETRY motion) would make it ignore every new scan -> the map
+# never grows.  Here every scan (at <= 5 Hz) is processed and the scan matcher itself
+# tracks the motion.  Loaded on top of slam_toolbox.yaml by autonomy.launch.py
+# (slam_mode:=lidar_only; nidar.sh picks it when the D455 is not connected).
+slam_toolbox:
+  ros__parameters:
+    minimum_travel_distance: 0.0
+    minimum_travel_heading: 0.0
+    minimum_time_interval: 0.2           # 5 Hz: keeps the pose graph and CPU in check
+    correlation_search_space_dimension: 0.8   # motion between scans comes only from matching
+    correlation_search_space_resolution: 0.01
+    link_match_minimum_response_fine: 0.15

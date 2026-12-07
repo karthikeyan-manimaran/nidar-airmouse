@@ -78,7 +78,7 @@ def lidar(true_occ, x, y, est, rng_m=8.0, n=360):
     est[iy[rr, first[rr]], ix[rr, first[rr]]] = 100
 
 
-def explore(true_occ, start_xy, r_hard=0.30, max_iter=400):
+def explore(true_occ, start_xy, r_hard=0.34, max_iter=400):
     S = true_occ.shape[0]
     est = np.full((S, S), -1, np.int8)
     pos = start_xy
@@ -141,7 +141,7 @@ def test_explores_maze_and_can_return():
     assert worst > 0.22, f"trajectory came within {worst:.2f} m of a wall"
 
     # 3. there is a valid path home on the final map
-    cm2 = build_costmap(gm, 0.30, robot_xy=pos)
+    cm2 = build_costmap(gm, 0.34, robot_xy=pos)
     home = nearest_traversable(cm2.cost, gm.w2c(*start), 6)
     here = nearest_traversable(cm2.cost, gm.w2c(*pos), 6)
     assert astar(cm2.cost, here, home) is not None

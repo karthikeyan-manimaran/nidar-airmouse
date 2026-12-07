@@ -33,6 +33,8 @@ setup(
             "depth_safety = nidar_nav.depth_safety_node:main",
             "gcs_server = nidar_nav.gcs_server_node:main",
             "yolo_node = nidar_nav.yolo_node:main",
+            "square_test = nidar_nav.square_test_node:main",
+            "obstacle_bridge = nidar_nav.obstacle_bridge_node:main",
         ],
     },
 )

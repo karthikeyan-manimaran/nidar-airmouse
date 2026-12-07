@@ -1,0 +1,32 @@
+# MAVROS (ROS 2) parameters for the NIDAR stack.
+# The px4_config.yaml / px4_pluginlists.yaml shipped with ros-foxy-mavros 2.4 are
+# still in ROS 1 format and crash mavros_node, so we use this file instead.
+
+/**:
+  ros__parameters:
+    # Load only the plugins the stack uses (all 59 cost CPU on the Orin).
+    # mavros semantics: denylist '*' = nothing, allowlist = exceptions.
+    plugin_denylist: ['*']
+    plugin_allowlist:
+      - sys_status        # /mavros/state, /mavros/battery, /mavros/set_mode
+      - sys_time          # timesync with the FCU clock
+      - command           # /mavros/cmd/arming, takeoff, ...
+      - imu               # /mavros/imu/data (gyro for fusion, attitude for scan levelling)
+      - local_position    # /mavros/local_position/{pose,odom,velocity_body}
+      - setpoint_raw      # /mavros/setpoint_raw/local (OFFBOARD carrot)
+      - vision_pose       # /mavros/vision_pose/pose -> EKF2 external vision
+      - distance_sensor   # /mavros/distance_sensor/rangefinder_pub
+      - rc_io             # RC channels (diagnostics)
+      - param             # read/set PX4 params from ROS
+      - home_position
+      - obstacle_distance # /mavros/obstacle/send -> OBSTACLE_DISTANCE (PX4 collision prevention)
+
+# Downward rangefinder that PX4 forwards as DISTANCE_SENSOR (the CAN flow module's range).
+/mavros/distance_sensor:
+  ros__parameters:
+    config: |
+      rangefinder_pub:
+        id: 0
+        frame_id: "rangefinder"
+        field_of_view: 0.0
+        send_tf: false

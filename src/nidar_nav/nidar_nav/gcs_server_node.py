@@ -12,6 +12,7 @@ RC RUN (pilot flies, everything but autonomy runs), TAKE RC CONTROL (PX4 Positio
 mode for the safety pilot), EMERGENCY STOP.
 """
 import json
+import socket
 import math
 import threading
 import time
@@ -27,9 +28,10 @@ from nidar_msgs.msg import DetectionArray, MissionStatus, SurvivorArray
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Empty
 
+from .footprint import Footprint
 from .grid_utils import ArenaGrid, col_label
 from .ros_util import QOS_LATCHED, QOS_RELIABLE, QOS_SENSOR, image_to_numpy, yaw_from_quat
 
@@ -56,7 +58,7 @@ button{font:inherit;font-weight:700;border:0;border-radius:6px;padding:10px 16px
 <header><h1>NIDAR AirMouse &middot; Ground Control</h1>
 <span class="pill" id="state">-</span><span class="pill" id="clock">00:00</span><span class="pill" id="batt">batt -</span></header>
 <main>
-<div class="col"><div class="card"><h2>2D map &middot; live</h2><img id="map" alt="map"></div></div>
+<div class="col"><div class="card"><h2>2D map &middot; live</h2><img id="map" alt="map" style="width:100%;max-width:1200px;height:auto;image-rendering:pixelated"></div></div>
 <div class="col">
 <div class="card"><h2>Live camera</h2><img src="/video.mjpg" alt="camera"></div>
 <div class="card"><h2>Mission</h2>
@@ -86,7 +88,7 @@ $('state').textContent=r.state;$('clock').textContent=fmt(r.elapsed_s);
 $('batt').textContent='batt '+(r.battery_pct>=0?r.battery_pct.toFixed(0)+'%':'-');
 $('surv').textContent=r.survivors.length+' / '+r.expected;$('cell').textContent=r.drone_cell;
 $('area').textContent=r.explored_area_m2.toFixed(1);$('fr').textContent=r.frontiers;
-$('detail').textContent=r.detail+(r.slam_ok?'':'  [SLAM POSE LOST]');
+$('detail').textContent=r.detail+(r.slam_ok?'':'  [SLAM POSE LOST]')+(r.bubble?'  |  bubble: '+r.bubble.state+(r.bubble.gap_m!==null?' (gap '+r.bubble.gap_m.toFixed(2)+' m)':''):'');
 $('tbar').style.width=Math.min(100,100*r.elapsed_s/r.time_limit_s)+'%';
 $('sv').innerHTML=r.survivors.map(s=>`<tr><td>${s.id}</td><td><b>${s.cell}</b></td><td>${s.x.toFixed(1)}, ${s.y.toFixed(1)}</td><td>${s.conf.toFixed(2)}</td></tr>`).join('');
 }catch(e){$('state').textContent='NO LINK'}}
@@ -103,9 +105,14 @@ class GcsServer(Node):
         d("map_frame", "map")
         d("base_frame", "base_link")
         d("image_topic", "/camera/color/image_raw")
-        d("video_width", 480)
-        d("video_fps", 10.0)
-        d("jpeg_quality", 65)
+        d("video_width", 424)
+        d("video_fps", 8.0)
+        d("jpeg_quality", 50)
+        d("bubble_radius", 0.39)   # drone bubble (prop circle)
+        d("bubble_margin", 0.25)   # keep-out margin
+        d("self_filter", 0.25)
+        d("scan_topic", "/scan_level")
+        d("raw_scan_topic", "/scan")    # live lidar overlay on the map (incl. points the self-filter drops)
         d("px_per_m", 40)
         d("expected_survivors", 6)
         d("cell_size", 1.0)
@@ -131,7 +138,11 @@ class GcsServer(Node):
         self.path = []
         self.goal = None
         self.start = None
-        self.frame = None            # latest BGR frame
+        self.frame = None            # latest BGR frame (already shrunk to video_width)
+        self.frame_scale = 1.0
+        self.img_msg = None          # newest camera message (converted in encoder_loop)
+        self.jpg, self.jpg_id = None, 0
+        self.jpg_cond = threading.Condition()
         self.dets = (0.0, [])
 
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10.0))
@@ -142,7 +153,17 @@ class GcsServer(Node):
         self.create_subscription(Path, "/nidar/nav/path", self.on_path, QOS_RELIABLE)
         self.create_subscription(PoseStamped, "/nidar/nav/goal", self.on_goal, QOS_RELIABLE)
         self.create_subscription(PoseStamped, "/nidar/start_pose", self.on_start, QOS_LATCHED)
-        self.create_subscription(Image, g("image_topic"), self.on_image, QOS_SENSOR)
+        # camera frames cost CPU in Python: subscribe only while a browser shows the video
+        self.image_topic, self.img_sub, self.viewers = g("image_topic"), None, 0
+        self.create_timer(1.0, self.update_image_sub)
+        self.map_png, self.map_png_t = None, 0.0   # rendered map cache (render <= 2 Hz)
+        # safety bubble: nearest lidar obstacle (distance from centre, bearing in body frame)
+        self.b_in, self.b_out = g("bubble_radius"), g("bubble_radius") + g("bubble_margin")
+        self.fp = Footprint()          # X500 V2 + 10" props, drawn to scale
+        self.self_filter, self.nearest, self.nearest_t = g("self_filter"), None, 0.0
+        self.create_subscription(LaserScan, g("scan_topic"), self.on_scan, QOS_SENSOR)
+        self.raw_scan, self.laser_yaw = None, None
+        self.create_subscription(LaserScan, g("raw_scan_topic"), self.on_raw_scan, QOS_SENSOR)
         self.create_subscription(DetectionArray, "/nidar/detections", self.on_dets, QOS_RELIABLE)
         self.start_pub = self.create_publisher(Empty, "/nidar/cmd/start", QOS_RELIABLE)
         self.abort_pub = self.create_publisher(Empty, "/nidar/cmd/abort", QOS_RELIABLE)
@@ -153,6 +174,7 @@ class GcsServer(Node):
         self.httpd = ThreadingHTTPServer(("0.0.0.0", int(g("port"))), self.make_handler())
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.encoder_loop, daemon=True).start()
         self.get_logger().info(f"GCS web UI on http://0.0.0.0:{int(g('port'))}")
 
     # ---------------------------------------------------------- subscriptions
@@ -185,17 +207,138 @@ class GcsServer(Node):
         with self.lock:
             self.dets = (time.time(), list(m.detections))
 
-    def on_image(self, m):
-        try:
-            a = image_to_numpy(m)
-        except ValueError:
+    def on_scan(self, m):
+        r = np.asarray(m.ranges, dtype=np.float32)
+        ok = np.isfinite(r) & (r > max(self.self_filter, m.range_min)) & (r < m.range_max)
+        if not ok.any():
+            self.nearest, self.nearest_t = None, time.time()
             return
-        if m.encoding == "rgb8":
-            a = cv2.cvtColor(a, cv2.COLOR_RGB2BGR)
-        elif m.encoding == "mono8":
-            a = cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+        i = int(np.argmin(np.where(ok, r, np.inf)))
+        self.nearest = (float(r[i]), m.angle_min + i * m.angle_increment)
+        self.nearest_t = time.time()
+
+    def on_raw_scan(self, m):
+        r = np.asarray(m.ranges, dtype=np.float32)
+        a = m.angle_min + np.arange(r.size, dtype=np.float32) * m.angle_increment
         with self.lock:
-            self.frame = a
+            self.raw_scan = (r, a, max(m.range_min, 0.05), m.range_max, m.header.frame_id, time.time())
+
+    def lidar_yaw(self, frame_id):
+        """Mounting yaw of the lidar relative to the drone's nose (from TF base_link->laser), cached."""
+        if self.laser_yaw is None:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.base_frame, frame_id, Time())
+                self.laser_yaw = yaw_from_quat(tf.transform.rotation)
+            except Exception:
+                return 0.0
+        return self.laser_yaw
+
+    def draw_scan(self, crop, px, ppm, pose):
+        """Live lidar layer: scan fan (gaps = blind directions), red = used points, orange = self-filtered,
+        magenta arrow = lidar 0 deg direction."""
+        with self.lock:
+            sc = self.raw_scan
+        if sc is None or pose is None or time.time() - sc[5] > 1.0:
+            return
+        r, a, rmin, rmax, frame, _ = sc
+        ly = self.lidar_yaw(frame)
+        valid = np.isfinite(r) & (r > rmin) & (r < rmax)
+        rv = np.where(valid, r, 0.0)
+        bx, by = rv * np.cos(a + ly), rv * np.sin(a + ly)
+        dropped = valid & self.fp.contains(np.where(valid, bx, 99.0), np.where(valid, by, 99.0))
+        X, Y, yaw = pose
+        c, sn = math.cos(yaw), math.sin(yaw)
+        mx, my = X + c * bx - sn * by, Y + sn * bx + c * by
+        # fan: every 3rd beam, blind beams collapse to the drone -> visible gaps
+        k = np.arange(0, r.size, 3)
+        rr = np.where(valid[k], r[k], 0.0)
+        fx = X + c * rr * np.cos(a[k] + ly) - sn * rr * np.sin(a[k] + ly)
+        fy = Y + sn * rr * np.cos(a[k] + ly) + c * rr * np.sin(a[k] + ly)
+        poly = np.array([px(x, y) for x, y in zip(fx, fy)], np.int32)
+        if len(poly) > 2:
+            ov = crop.copy()
+            cv2.fillPoly(ov, [poly], (90, 90, 255))
+            cv2.addWeighted(ov, 0.16, crop, 0.84, 0, crop)
+        for i in np.nonzero(valid & ~dropped)[0][::2]:
+            cv2.circle(crop, px(mx[i], my[i]), 1, (0, 0, 220), -1)
+        for i in np.nonzero(dropped)[0]:
+            cv2.circle(crop, px(mx[i], my[i]), 1, (0, 140, 255), -1)
+        # lidar 0-deg mark
+        d0 = (X, Y)
+        d1 = (X + 0.7 * math.cos(yaw + ly), Y + 0.7 * math.sin(yaw + ly))
+        cv2.arrowedLine(crop, px(*d0), px(*d1), (200, 0, 200), 2, cv2.LINE_AA, tipLength=0.25)
+        cv2.putText(crop, "lidar 0", px(*d1), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 0, 200), 1, cv2.LINE_AA)
+        seen = 100.0 * valid.mean()
+        cv2.putText(crop, f"lidar: {seen:.0f}% of beams return  |  red = used, orange = own frame (filtered)",
+                    (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (60, 60, 60), 1, cv2.LINE_AA)
+
+    def bubble_state(self):
+        """(clearance from drone centre [m] or None, 'clear'|'keep-out'|'STRIKE'|'no lidar')."""
+        if self.nearest is None or time.time() - self.nearest_t > 1.0:
+            return None, "no lidar"
+        d = self.nearest[0]
+        return d, ("STRIKE" if d < self.b_in else "keep-out" if d < self.b_out else "clear")
+
+    def update_image_sub(self):
+        if self.viewers > 0 and self.img_sub is None:
+            self.img_sub = self.create_subscription(Image, self.image_topic, self.on_image, QOS_SENSOR)
+        elif self.viewers == 0 and self.img_sub is not None:
+            self.destroy_subscription(self.img_sub)
+            self.img_sub = None
+            with self.lock:
+                self.img_msg, self.frame = None, None
+
+    def map_png_cached(self) -> bytes:
+        now = time.time()
+        with self.lock:
+            if self.map_png is not None and now - self.map_png_t < 0.5:
+                return self.map_png
+        png = self.render_map()
+        with self.lock:
+            self.map_png, self.map_png_t = png, now
+        return png
+
+    def on_image(self, m):
+        # keep only the newest message; conversion + JPEG happen in the encoder thread
+        with self.lock:
+            self.img_msg = m
+
+    def encoder_loop(self):
+        """Encode the newest camera frame ONCE at video_fps and share the JPEG with every viewer."""
+        period = 1.0 / max(1.0, self.vfps)
+        last_msg = None
+        while rclpy.ok():
+            t0 = time.time()
+            if self.viewers == 0:
+                time.sleep(0.5)
+                continue
+            with self.lock:
+                m = self.img_msg
+            if m is not None and m is not last_msg:
+                last_msg = m
+                try:
+                    a = image_to_numpy(m)
+                    if m.encoding == "rgb8":
+                        a = cv2.cvtColor(a, cv2.COLOR_RGB2BGR)
+                    elif m.encoding == "mono8":
+                        a = cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+                    if a.shape[1] > self.vw:     # shrink first: cheaper drawing + encoding
+                        a = cv2.resize(a, (self.vw, int(a.shape[0] * self.vw / a.shape[1])),
+                                       interpolation=cv2.INTER_AREA)
+                    with self.lock:
+                        self.frame, self.frame_scale = a, a.shape[1] / float(m.width)
+                except ValueError:
+                    pass
+                jpg = self.video_frame()
+                with self.jpg_cond:
+                    self.jpg, self.jpg_id = jpg, self.jpg_id + 1
+                    self.jpg_cond.notify_all()
+            elif self.jpg is None:
+                jpg = self.video_frame()          # "no camera frame" placeholder
+                with self.jpg_cond:
+                    self.jpg, self.jpg_id = jpg, self.jpg_id + 1
+                    self.jpg_cond.notify_all()
+            time.sleep(max(0.0, period - (time.time() - t0)))
 
     # --------------------------------------------------------------- pose
     def pose(self):
@@ -233,7 +376,12 @@ class GcsServer(Node):
         img[free] = (250, 250, 250)
         img[shade == 1] = (235, 245, 250)                        # corridor (BGR: warm white)
         img[shade == 2] = (250, 235, 215)                        # room (light blue)
-        img[occ] = (30, 30, 30)
+        img[occ] = (225, 225, 225)                              # wall cells: light; drawn as dots below
+        # 1.5 m unknown border around the SLAM grid, so a drone at the edge of the map is fully visible
+        B = int(1.5 / res)
+        img = cv2.copyMakeBorder(img, B, B, B, B, cv2.BORDER_CONSTANT, value=(205, 205, 205))
+        arr = np.pad(arr, B, constant_values=-1)
+        org_x, org_y = m.info.origin.position.x - B * res, m.info.origin.position.y - B * res
 
         # crop to known area + margin, to ~full image of map
         ys, xs = np.nonzero(arr >= 0)
@@ -243,21 +391,42 @@ class GcsServer(Node):
             y0, y1 = max(0, ys.min() - pad), min(arr.shape[0], ys.max() + pad)
         else:
             x0, y0, x1, y1 = 0, 0, arr.shape[1], arr.shape[0]
-        # also keep drone + start visible
+        # also keep drone (+ its keep-out bubble) and start visible
+        pad = max(pad, int((self.b_out + 0.5) / res))
         for p in ([pose] if pose else []) + ([start] if start else []):
-            cx = int((p[0] - m.info.origin.position.x) / res)
-            cy = int((p[1] - m.info.origin.position.y) / res)
+            cx = int((p[0] - org_x) / res)
+            cy = int((p[1] - org_y) / res)
             x0, x1 = min(x0, max(0, cx - pad)), max(x1, min(arr.shape[1], cx + pad))
             y0, y1 = min(y0, max(0, cy - pad)), max(y1, min(arr.shape[0], cy + pad))
         crop = img[y0:y1, x0:x1]
-        s = self.ppm * res                                       # px per map cell
+        # fit the known map into a fixed 1200 x 800 canvas (the panel's shape): whole map visible,
+        # sharp, never stretched by the browser; the drone is always inside (see crop above)
+        CW, CH = 1200, 800
+        wm, hm = max(x1 - x0, 1) * res, max(y1 - y0, 1) * res
+        ppm = float(max(10.0, min(160.0, (CW - 20) / wm, (CH - 20) / hm)))
+        s = ppm * res                                            # px per map cell
         crop = cv2.resize(crop, None, fx=s, fy=s, interpolation=cv2.INTER_NEAREST)
         crop = np.ascontiguousarray(crop[::-1])                  # +y up
-        Hc = crop.shape[0]
-        ox, oy = m.info.origin.position.x + x0 * res, m.info.origin.position.y + y0 * res
+        h, w = crop.shape[:2]
+        canvas = np.full((CH, CW, 3), 205, np.uint8)
+        offx, offy = max(0, (CW - w) // 2), max(0, (CH - h) // 2)
+        canvas[offy:offy + min(h, CH), offx:offx + min(w, CW)] = crop[:CH, :CW]
+        crop = canvas
+        Hc = h
+        ox, oy = org_x + x0 * res, org_y + y0 * res
 
         def px(x, y):
-            return int((x - ox) * self.ppm), int(Hc - (y - oy) * self.ppm)
+            return offx + int((x - ox) * ppm), offy + int(Hc - (y - oy) * ppm)
+
+        # walls / obstacles as small dots at the cell centres (crisp thin lines instead of big squares)
+        oy_i, ox_i = np.nonzero(arr[y0:y1, x0:x1] >= 65)
+        if ox_i.size:
+            cx = (offx + (ox_i + 0.5) * s).astype(np.int32)
+            cy = (offy + Hc - (oy_i + 0.5) * s).astype(np.int32)
+            rdot = 1 if s < 5 else 2
+            okp = (cx >= 0) & (cx < crop.shape[1]) & (cy >= 0) & (cy < crop.shape[0])
+            for xx, yy in zip(cx[okp], cy[okp]):
+                cv2.circle(crop, (int(xx), int(yy)), rdot, (25, 25, 25), -1)
 
         # arena grid + labels
         if start is not None:
@@ -289,6 +458,7 @@ class GcsServer(Node):
             cv2.circle(crop, (sx, sy), 14, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(crop, f"#{sv.id} {sv.grid_cell}", (sx + 16, sy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                         (0, 0, 200), 2, cv2.LINE_AA)
+        self.draw_scan(crop, px, ppm, pose)
         if pose is not None:
             dx, dy = px(pose[0], pose[1])
             yaw = pose[2]
@@ -296,7 +466,41 @@ class GcsServer(Node):
             l = (dx + int(10 * math.cos(yaw + 2.5)), dy - int(10 * math.sin(yaw + 2.5)))
             r = (dx + int(10 * math.cos(yaw - 2.5)), dy - int(10 * math.sin(yaw - 2.5)))
             cv2.fillPoly(crop, [np.array([tip, l, r], np.int32)], (230, 120, 20))
-            cv2.circle(crop, (dx, dy), 18, (230, 120, 20), 1, cv2.LINE_AA)
+            # safety bubble (to scale): inner = drone/prop circle, outer = keep-out zone
+            d, state = self.bubble_state()
+            col = {"clear": (60, 170, 60), "keep-out": (0, 140, 255), "STRIKE": (0, 0, 230)}.get(state, (150, 150, 150))
+            r_in, r_out = max(3, int(self.b_in * ppm)), max(4, int(self.b_out * ppm))
+            ov = crop.copy()
+            cv2.circle(ov, (dx, dy), r_out, col, -1, cv2.LINE_AA)
+            cv2.addWeighted(ov, 0.18, crop, 0.82, 0, crop)
+            cv2.circle(crop, (dx, dy), r_out, col, 1, cv2.LINE_AA)
+            cv2.circle(crop, (dx, dy), r_in, col, 2, cv2.LINE_AA)
+            # the drone itself, to scale: centre plate, arms, motors, 10" prop discs
+            c, sn = math.cos(yaw), math.sin(yaw)
+            def bp(bx, by):              # body frame (x fwd, y left) -> image px
+                return (dx + int((c * bx - sn * by) * ppm), dy - int((sn * bx + c * by) * ppm))
+            h = self.fp.plate_half
+            cv2.fillPoly(crop, [np.array([bp(h, h), bp(-h, h), bp(-h, -h), bp(h, -h)], np.int32)], (90, 90, 90))
+            for k, (mx, my) in enumerate(self.fp.motors):
+                cv2.line(crop, (dx, dy), bp(mx, my), (70, 70, 70), 2, cv2.LINE_AA)
+                pr = max(2, int(self.fp.prop_r * ppm))
+                front = mx > 0
+                cv2.circle(crop, bp(mx, my), pr, (40, 40, 200) if front else (60, 60, 60), 1, cv2.LINE_AA)
+                cv2.circle(crop, bp(mx, my), 2, (40, 40, 40), -1, cv2.LINE_AA)
+            if d is not None and self.nearest is not None:
+                a = yaw + self.nearest[1]
+                ex, ey = dx + int(d * ppm * math.cos(a)), dy - int(d * ppm * math.sin(a))
+                cv2.line(crop, (dx, dy), (ex, ey), col, 1, cv2.LINE_AA)
+                cv2.circle(crop, (ex, ey), 3, col, -1, cv2.LINE_AA)
+                gap = d - self.b_in
+                txt = f"{state}  gap {gap:+.2f} m" if state != "clear" else f"clear  gap {gap:.2f} m"
+                cv2.putText(crop, txt, (dx + r_out + 4, dy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+        bx0, by0 = 12, crop.shape[0] - 14                        # 1 m scale bar
+        cv2.line(crop, (bx0, by0), (bx0 + int(ppm), by0), (40, 40, 40), 3)
+        cv2.putText(crop, "1 m", (bx0, by0 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (40, 40, 40), 1, cv2.LINE_AA)
+        if pose is None:
+            cv2.putText(crop, "no drone pose (map->base_link TF missing)", (bx0, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                        (0, 0, 200), 2, cv2.LINE_AA)
         return cv2.imencode(".png", crop)[1].tobytes()
 
     def state_json(self) -> bytes:
@@ -305,24 +509,31 @@ class GcsServer(Node):
         d = {"state": "NO DATA", "detail": "", "elapsed_s": 0.0, "time_limit_s": 1800.0, "battery_pct": -1,
              "explored_area_m2": 0.0, "frontiers": 0, "slam_ok": False, "drone_cell": "-",
              "expected": self.expected, "survivors": []}
+        if st is None:            # no mission manager (e.g. flight tests): judge SLAM ourselves
+            d.update(state="NO MISSION", detail="mapping only", slam_ok=self.pose() is not None and self.map is not None)
         if st is not None:
             d.update(state=st.state, detail=st.detail, elapsed_s=st.elapsed_s, time_limit_s=st.time_limit_s,
                      battery_pct=st.battery_pct, explored_area_m2=st.explored_area_m2,
                      frontiers=st.frontiers_remaining, slam_ok=st.slam_ok, drone_cell=st.drone_cell)
         d["survivors"] = [{"id": s.id, "cell": s.grid_cell, "x": s.position.x, "y": s.position.y,
                            "conf": s.confidence} for s in surv]
+        clear, bstate = self.bubble_state()
+        d["bubble"] = {"state": bstate, "nearest_m": None if clear is None else round(clear, 2),
+                       "gap_m": None if clear is None else round(clear - self.b_in, 2),
+                       "drone_radius_m": self.b_in, "keepout_radius_m": round(self.b_out, 2)}
         return json.dumps(d).encode()
 
     def video_frame(self):
         with self.lock:
             f = None if self.frame is None else self.frame.copy()
+            k = getattr(self, "frame_scale", 1.0)
             t, dets = self.dets
         if f is None:
             f = np.full((270, 480, 3), 40, np.uint8)
             cv2.putText(f, "no camera frame", (130, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 1)
         elif time.time() - t < 0.6:
-            for dt in dets:
-                p1, p2 = (int(dt.x_min), int(dt.y_min)), (int(dt.x_max), int(dt.y_max))
+            for dt in dets:     # detection boxes are in full camera pixels; frame is shrunk by k
+                p1, p2 = (int(dt.x_min * k), int(dt.y_min * k)), (int(dt.x_max * k), int(dt.y_max * k))
                 cv2.rectangle(f, p1, p2, (0, 255, 0), 2)
                 cv2.putText(f, f"{dt.label} {dt.score:.2f}", (p1[0], max(12, p1[1] - 5)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
@@ -354,17 +565,35 @@ class GcsServer(Node):
                     elif path == "/api/state":
                         self._send(200, node.state_json(), "application/json")
                     elif path == "/map.png":
-                        self._send(200, node.render_map(), "image/png")
+                        self._send(200, node.map_png_cached(), "image/png")
                     elif path == "/video.mjpg":
+                        # small send buffer: on a slow link frames are DROPPED instead of queued,
+                        # so the picture stays live (no growing delay)
+                        try:
+                            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+                            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
                         self.send_response(200)
                         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                        self.send_header("Cache-Control", "no-store")
                         self.end_headers()
-                        period = 1.0 / node.vfps
-                        while rclpy.ok():
-                            jpg = node.video_frame()
-                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                             + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
-                            time.sleep(period)
+                        sent = -1
+                        with node.lock:
+                            node.viewers += 1
+                        try:
+                            while rclpy.ok():
+                                with node.jpg_cond:
+                                    node.jpg_cond.wait_for(lambda: node.jpg_id != sent, timeout=2.0)
+                                    jpg, sent = node.jpg, node.jpg_id
+                                if jpg is None:
+                                    continue
+                                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                                 + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+                                self.wfile.flush()
+                        finally:
+                            with node.lock:
+                                node.viewers -= 1
                     else:
                         self._send(404, b"not found", "text/plain")
                 except (BrokenPipeError, ConnectionResetError):

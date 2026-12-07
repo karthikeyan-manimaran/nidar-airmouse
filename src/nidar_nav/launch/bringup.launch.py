@@ -18,12 +18,14 @@ def generate_launch_description():
             launch_arguments={k: v for k, v in args.items()}.items())
 
     return LaunchDescription([
-        DeclareLaunchArgument("fcu_url", default_value="serial:///dev/ttyTHS1:921600"),
+        DeclareLaunchArgument("fcu_url", default_value="serial:///dev/ttyTHS0:921600"),
         DeclareLaunchArgument("lidar_port", default_value="/dev/rplidar"),
+        DeclareLaunchArgument("lidar_baud", default_value="1000000"),   # S2/S3 1000000, A1/A2 115200 (nidar.sh auto-detects)
         DeclareLaunchArgument("start_yolo", default_value="false"),
+        DeclareLaunchArgument("slam_mode", default_value="odom"),   # lidar_only when no VO/flow odometry
         DeclareLaunchArgument("yolo_model", default_value="/home/nvidia/models/survivor.engine"),
         inc("mavros.launch.py", fcu_url=LC("fcu_url")),
-        inc("sensors.launch.py", lidar_port=LC("lidar_port")),
+        inc("sensors.launch.py", lidar_port=LC("lidar_port"), lidar_baud=LC("lidar_baud")),
         inc("vo.launch.py"),
-        inc("autonomy.launch.py", start_yolo=LC("start_yolo"), yolo_model=LC("yolo_model")),
+        inc("autonomy.launch.py", start_yolo=LC("start_yolo"), yolo_model=LC("yolo_model"), slam_mode=LC("slam_mode")),
     ])

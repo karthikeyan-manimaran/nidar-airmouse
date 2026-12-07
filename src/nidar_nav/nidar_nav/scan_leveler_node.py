@@ -15,6 +15,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan
 
+from .footprint import Footprint, filter_scan
 from .lidar_compass import level_scan
 from .ros_util import QOS_SENSOR, yaw_from_quat
 
@@ -36,8 +37,11 @@ class ScanLeveler(Node):
         d("base_frame", "base_link")
         d("ceiling", 2.44)
         d("imu_timeout", 0.3)
+        d("self_filter_footprint", True)   # drop returns that hit the drone itself (X500 V2 shape)
         g = lambda n: self.get_parameter(n).value
         self.base_frame, self.ceiling, self.imu_timeout = g("base_frame"), g("ceiling"), g("imu_timeout")
+        self.fp = Footprint() if g("self_filter_footprint") else None
+        self.self_hits = 0
         self.rp = None
         self.rp_t = -1e9
         self.height = None
@@ -52,6 +56,14 @@ class ScanLeveler(Node):
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
+    def drop_tf(self):
+        if self.tf_listener is not None:
+            try:
+                self.tf_listener.unregister()
+            except Exception:
+                pass
+            self.tf_listener = None
+
     def on_imu(self, m: Imu):
         self.rp = roll_pitch(m.orientation)
         self.rp_t = self.now()
@@ -64,20 +76,24 @@ class ScanLeveler(Node):
             try:
                 tf = self.tf_buffer.lookup_transform(self.base_frame, m.header.frame_id, Time())
                 self.laser_yaw = yaw_from_quat(tf.transform.rotation)
+                self.drop_tf()        # static mount: no need to process ~70 /tf msgs/s any more
             except Exception:
                 self.laser_yaw = 0.0 if self.now() > 5.0 else None
                 if self.laser_yaw is None:
                     return
+                self.drop_tf()
         out = LaserScan()
         out.header = m.header
         out.angle_min, out.angle_max, out.angle_increment = m.angle_min, m.angle_max, m.angle_increment
         out.time_increment, out.scan_time = m.time_increment, m.scan_time
         out.range_min, out.range_max = m.range_min, m.range_max
         r = np.asarray(m.ranges, dtype=np.float64)
+        ang = m.angle_min + np.arange(r.size) * m.angle_increment
+        if self.fp is not None:                   # the drone's own arms / motors / props in the scan plane
+            r, self.self_hits = filter_scan(r, ang, self.fp, lidar_yaw=self.laser_yaw)
         if self.rp is None or self.now() - self.rp_t > self.imu_timeout:
-            out.ranges = m.ranges                 # no attitude: pass through unchanged
+            out.ranges = [float(v) for v in r]    # no attitude: not levelled
         else:
-            ang = m.angle_min + np.arange(r.size) * m.angle_increment
             lv = level_scan(r, ang, self.rp[0], self.rp[1], self.laser_yaw, self.height, self.ceiling)
             out.ranges = [float(v) for v in lv]
         out.intensities = []

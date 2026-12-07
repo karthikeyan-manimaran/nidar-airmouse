@@ -24,12 +24,14 @@ def static_tf(parent, child, x, y, z, yaw="0", pitch="0", roll="0"):
 def generate_launch_description():
     args = [
         DeclareLaunchArgument("lidar_port", default_value="/dev/rplidar"),   # udev symlink, see scripts/99-nidar.rules
-        DeclareLaunchArgument("lidar_baud", default_value="1000000"),   # S3 = 1 Mbaud
+        DeclareLaunchArgument("lidar_baud", default_value="1000000"),   # S2/S3 1000000, A3 256000, A1/A2 115200
         DeclareLaunchArgument("lidar_x", default_value="0.0"),
         DeclareLaunchArgument("lidar_y", default_value="0.0"),
         DeclareLaunchArgument("lidar_z", default_value="0.08"),
-        # RPLidar zero angle points at the cable side; set pi (3.14159) if mounted backwards
-        DeclareLaunchArgument("lidar_yaw", default_value="0.0"),
+        # sllidar's laser-frame +x is the side OPPOSITE the triangle mark on the S3's top cover
+        # (measured: device 0 deg comes out at 180 deg in /scan).  Our S3 is mounted with its
+        # triangle facing the drone's nose (same as the Pixhawk arrow) -> yaw = pi.
+        DeclareLaunchArgument("lidar_yaw", default_value="3.14159"),
         DeclareLaunchArgument("cam_x", default_value="0.15"),
         DeclareLaunchArgument("cam_y", default_value="0.0"),
         DeclareLaunchArgument("cam_z", default_value="0.05"),
@@ -54,9 +56,13 @@ def generate_launch_description():
             "enable_gyro": "false", "enable_accel": "false",
             "enable_infra1": "false", "enable_infra2": "false",
             "pointcloud.enable": "false",
-            "rgb_camera.profile": "640x360x30", "depth_module.profile": "640x360x30",
-            "color_width": "640", "color_height": "360", "color_fps": "30",
-            "depth_width": "640", "depth_height": "360", "depth_fps": "30",
+            # hardware-synced framesets: colour and aligned depth get the SAME timestamp
+            # (without it rtabmap pairs frames one period = 33 ms apart -> worse VO)
+            "enable_sync": "true",
+            # 15 fps: halves driver + depth-alignment CPU and every image subscriber; VO tracks fine at 0.5 m/s
+            "rgb_camera.profile": "640x360x15", "depth_module.profile": "640x360x15",
+            "color_width": "640", "color_height": "360", "color_fps": "15",
+            "depth_width": "640", "depth_height": "360", "depth_fps": "15",
         }.items())
 
     return LaunchDescription(args + [

@@ -22,7 +22,17 @@
     flip_rows: false        # true if row numbers increase to the RIGHT of the column direction
 
     expected_survivors: 6
-    r_hard: 0.30            # planner never goes closer than this to a wall (m)
+    # ---- AIRFRAME: Holybro X500 V2, 500 mm wheelbase, 1045 (10") props --------
+    #   motor 0.250 m from centre, prop radius 0.127 m
+    #   -> reach in ANY direction (spins, corners)       0.377 m  = r_swept
+    #   -> reach sideways with arms aligned to walls     0.304 m  (yaw_snap keeps it aligned)
+    #   1 m corridor, centred: 0.196 m to each wall aligned, 0.123 m while spinning
+    r_hard: 0.34            # drone CENTRE never planned closer than this to a wall (> 0.304 aligned reach)
+    # ---- SAFETY BUBBLE (obstacle avoidance, shown on the GCS map) ------------------
+    bubble_radius: 0.39     # inner bubble = the drone itself: prop tips 0.377 m + 1 cm. Obstacle inside = prop strike
+    bubble_margin: 0.25     # outer bubble = keep-out zone: drone brakes to stop before anything enters it,
+                            #   and is pushed away if something does (outer radius = 0.39 + 0.25 = 0.64 m)
+    self_filter: 0.25       # lidar returns closer than this are the drone's own frame/legs/cables - ignored
     plan_factor: 2          # planning grid = slam resolution(0.05) * 2 = 0.10 m
 
 # ---- sensor fusion (D455 VO + flow velocity + gyro + rangefinder; SLAM -> PX4) ----
@@ -32,7 +42,11 @@ nidar_fusion:
     vel_topic: /mavros/local_position/velocity_body      # PX4 flow-based velocity
     imu_topic: /mavros/imu/data
     range_topic: /mavros/distance_sensor/rangefinder_pub # check `ros2 topic list | grep distance`
-    send_vision: true        # SLAM pose -> PX4 EKF2 external vision (needed for tight position hold)
+    rate: 30.0               # odom->base_link TF + /nidar/odom (Hz)
+    send_vision: false       # SLAM pose -> PX4 EKF2 external vision.  OFF until validated with the camera:
+                             #   a wrong/drifting vision heading makes PX4 fight it with constant yaw torque
+                             #   (one motor pair spins faster and heats up).  Enable only with EKF2_EV_CTRL set
+                             #   deliberately (docs/px4_params.txt) after a hover test.
     vision_rate: 30.0
     r_vo_pos: 0.03
     r_vel: 0.12
@@ -70,8 +84,7 @@ nidar_navigator:
     yaw_snap_deg: 90.0      # keep heading aligned with maze axes (smaller footprint in corridors); 0 = off
     yaw_rate_max: 0.8
     spin_rate: 0.8          # rad/s (full turn = 7.9 s; spins end early once the room is covered)
-    r_swept: 0.36           # circumscribed radius: 0.5 m square (400 frame + 2*50 prop) -> 0.354 m
-    path_min_clear: 0.33
+    path_min_clear: 0.40    # path shortcuts keep >= this from walls/corners (> 0.377: no corner clipping)
     depth_stop_enable: true
 
 # ---- mission manager --------------------------------------------------------
@@ -87,6 +100,7 @@ nidar_mission:
     spin_radius: 2.5
     spin_min_new_cells: 45
     spin_done_cells: 12
+    spin_min_clear: 0.43    # coverage spins only where walls are >= this far (0.377 props + 5 cm)
     camera_fov_deg: 87.0    # D455 RGB horizontal FOV
     camera_range: 3.5       # how far your YOLO model reliably detects a survivor (m)
     land_at_exit: true
@@ -113,7 +127,7 @@ nidar_survivors:
 # ---- forward depth tunnel check --------------------------------------------
 nidar_depth_safety:
   ros__parameters:
-    half_width: 0.32
+    half_width: 0.33        # forward tunnel: 0.304 m side reach (X500 V2, aligned) + margin
     half_height: 0.30
     zmax: 3.0
 
@@ -121,6 +135,7 @@ nidar_depth_safety:
 nidar_gcs:
   ros__parameters:
     port: 8080
-    video_width: 480
-    video_fps: 10.0
+    video_width: 424        # small + few fps: stays live on a weak WiFi link (raise on a good link)
+    video_fps: 8.0
+    jpeg_quality: 50
     px_per_m: 40

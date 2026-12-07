@@ -30,6 +30,15 @@ sudo usermod -aG dialout "$USER"
 # the serial console getty must not grab the Pixhawk UART
 if systemctl list-unit-files | grep -q nvgetty; then sudo systemctl disable --now nvgetty || true; fi
 
+echo "== 3b Pixhawk Ethernet link: static 192.168.0.10 on eth0 (Pixhawk = 192.168.0.3)"
+if nmcli -t -f NAME,DEVICE con show 2>/dev/null | grep -q ":eth0$"; then
+  CON=$(nmcli -t -f NAME,DEVICE con show | grep ":eth0$" | cut -d: -f1)
+  sudo nmcli connection modify "$CON" ipv4.method manual ipv4.addresses 192.168.0.10/24 \
+       ipv4.gateway "" ipv4.never-default yes ipv6.method ignore && sudo nmcli connection up "$CON" || true
+else
+  echo "   (no NetworkManager profile on eth0 - nidar adds the address at start-up instead)"
+fi
+
 echo "== 4/5 Sensor drivers that are built from source (RPLidar S3)"
 if [ ! -d "$WS/src/sllidar_ros2" ]; then
   git clone --depth 1 https://github.com/Slamtec/sllidar_ros2.git "$WS/src/sllidar_ros2" || \

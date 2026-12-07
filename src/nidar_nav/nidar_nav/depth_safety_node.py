@@ -20,7 +20,7 @@ class DepthSafety(Node):
         super().__init__("nidar_depth_safety")
         self.declare_parameter("depth_topic", "/camera/aligned_depth_to_color/image_raw")
         self.declare_parameter("info_topic", "/camera/color/camera_info")
-        self.declare_parameter("half_width", 0.32)       # tunnel half-width (m)
+        self.declare_parameter("half_width", 0.33)       # tunnel half-width (m)
         self.declare_parameter("half_height", 0.30)
         self.declare_parameter("cam_height_offset", 0.0) # camera optical centre above drone centre (m)
         self.declare_parameter("stride", 6)

@@ -10,12 +10,31 @@
 # !! firmware you flash.  [YOURS] = depends on hardware you chose.
 # ---------------------------------------------------------------------------
 
-# --- companion link: Orin NX /dev/ttyTHS1 <-> Pixhawk TELEM2 ---
-MAV_1_CONFIG        102      # TELEM2
-MAV_1_MODE          2        # Onboard (streams attitude/local position/distance sensor at high rate)
-MAV_1_RATE          0        # auto (max for the baud rate)
+# --- companion link 1 (DEFAULT): serial Pixhawk TELEM2 <-> Orin /dev/ttyTHS0 @ 921600 ---
+#   Internal on the Holybro baseboard.  JetPack 5 calls it ttyTHS0 (Holybro's JetPack 6 docs: ttyTHS1).
+#   PX4's auto-started TELEM2 instance uses hardware flow control and sends NOTHING (the Orin
+#   side does not drive CTS), so start it ourselves with flow control off:
+MAV_1_CONFIG        0        # no auto-start on TELEM2 ...
 SER_TEL2_BAUD       921600
-MAV_1_FORWARD       0
+#   ... /fs/microsd/etc/extras.txt (one line, created via the MAVLink console):
+#     mavlink start -d /dev/ttyS4 -b 921600 -m onboard -r 80000 -Z      (-Z = flow control OFF)
+#   Check: `mavlink status` -> instance on /dev/ttyS4, flow control: OFF, tx > 0 B/s
+
+# --- companion link 2 (fallback): Ethernet through the Holybro baseboard switch ---
+#   Pixhawk 192.168.0.3 (static) <-> Orin eth0 192.168.0.10, MAVROS udp://:14540@192.168.0.3:14540
+#   Static IP on the Pixhawk (NSH / MAVLink console):
+#     echo DEVICE=eth0 > /fs/microsd/net.cfg ; echo BOOTPROTO=static >> /fs/microsd/net.cfg
+#     echo NETMASK=255.255.255.0 >> /fs/microsd/net.cfg ; echo IPADDR=192.168.0.3 >> /fs/microsd/net.cfg
+#     echo ROUTER=192.168.0.254 >> /fs/microsd/net.cfg ; echo DNS=192.168.0.254 >> /fs/microsd/net.cfg
+#     netman update          (reboots)   -- default BOOTPROTO=fallback waits for DHCP first
+MAV_2_CONFIG        1000     # Ethernet
+MAV_2_MODE          2        # Onboard
+MAV_2_RATE          1000000  # B/s
+MAV_2_UDP_PRT       14540
+MAV_2_REMOTE_PRT    14540
+MAV_2_BROADCAST     1
+
+#   (scripts/enable_ttyTHS1.sh enables UARTB = ttyTHS1 on JetPack 5; it is NOT the TELEM2 link.)
 
 # --- optical flow on CAN (DroneCAN) ---
 UAVCAN_ENABLE       2        # sensors automatic config
@@ -39,7 +58,7 @@ COM_ARM_WO_GPS      1
 # [YOURS] EKF2_OF_POS_X/Y/Z, EKF2_RNG_POS_X/Y/Z, EKF2_OF_DELAY
 
 # --- position control (indoor, slow, level - keeps the 2D lidar plane flat) ---
-MPC_POS_MODE        4        # acceleration based (smooth)
+MPC_POS_MODE        3        # smoothed velocity: REQUIRED for collision prevention in Position mode on PX4 1.14 (0 or 3)
 MPC_TILTMAX_AIR     10
 MPC_XY_VEL_MAX      0.8
 MPC_XY_CRUISE       0.5
@@ -53,6 +72,17 @@ MPC_XY_P            0.95     # position hold gain - tune on the real airframe
 MPC_XY_VEL_P_ACC    1.8
 MPC_XY_VEL_I_ACC    0.4
 MPC_XY_VEL_D_ACC    0.2
+
+# --- COLLISION PREVENTION (DJI-style: in POSITION mode the drone will not move towards an obstacle,
+#     whatever the sticks command; it is never pushed back).  Data: the Orin's obstacle_bridge node
+#     sends the 360 deg lidar as OBSTACLE_DISTANCE (72 x 5 deg) at ~10 Hz via MAVROS.
+#     Not active in Altitude / Stabilized / Acro (no position control there).  Offboard missions use
+#     their own avoidance.  If the stream stops for 5 s PX4 switches to HOLD.
+CP_DIST             0.60     # m from the drone CENTRE (lidar) -> X500 prop tips stop ~0.22 m from the wall
+CP_DELAY            0.2      # s  sensor + estimation delay
+CP_GUIDE_ANG        0        # deg 0 = just block (no sliding along walls); 30 = guide around
+CP_GO_NO_DATA       0        # don't fly into directions without lidar data
+#   Check: QGC MAVLink Inspector shows OBSTACLE_DISTANCE; push towards a wall in Position mode -> it stops.
 
 # --- failsafes (rules: low battery, command-link loss, geofence, abort, recall) ---
 COM_OF_LOSS_T       0.5      # no OFFBOARD setpoint for 0.5 s -> offboard-loss failsafe

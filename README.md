@@ -7,7 +7,8 @@ the exit, all from one command on a Jetson.
 | Part | Hardware |
 |---|---|
 | Companion computer | NVIDIA Jetson Orin NX 16 GB, Ubuntu 20.04 / JetPack 5, **ROS 2 Foxy** |
-| Flight controller | Pixhawk 6X Pro running **PX4**, connected to the Orin on **`/dev/ttyTHS1` @ 921600** |
+| Airframe | **Holybro X500 V2**: 500 mm wheelbase, 1045 (10") props → reaches **0.377 m** from centre in any direction, 0.304 m sideways with arms aligned to the walls |
+| Flight controller | Pixhawk 6X Pro running **PX4 1.14**, linked to the Orin by **serial: TELEM2 ↔ `/dev/ttyTHS0` @ 921600** (internal on the Holybro baseboard; JetPack 5 name - Holybro's JetPack 6 docs say `ttyTHS1`). PX4 TELEM2 MAVLink must run with **flow control off** (`MAV_1_CONFIG=0` + `extras.txt`, see [docs/px4_params.txt](docs/px4_params.txt)). Fallback: Ethernet `udp://:14540@192.168.0.3:14540` |
 | Optical flow + rangefinder | On the Pixhawk **CAN** port (fused by PX4) |
 | Lidar | RPLidar S3 on Orin USB |
 | Camera | Intel RealSense D455 on Orin USB 3 |
@@ -234,6 +235,43 @@ Never skip a step; stop at the first one that misbehaves. Details in [`docs/SETU
 | 6 | **Autonomous, one room then one corridor**, `v_max: 0.3` | no wall contact, map crisp, `compass_ok` true |
 | 7 | **Full mock maze with dummies**, timed | survivors tagged in the right grid boxes, returns and lands |
 
+## 6c. Flight-test missions (Offboard) and RC obstacle stop
+
+**Pixhawk link:** serial **TELEM2 ↔ Orin `/dev/ttyTHS0` @ 921600** (JetPack 5 name; Holybro's JetPack 6
+guide says `ttyTHS1`).  PX4's own TELEM2 instance waits for hardware flow control and sends nothing, so
+`MAV_1_CONFIG=0` and `/fs/microsd/etc/extras.txt` starts it with flow control off (docs/px4_params.txt).
+TELEM1 stays the telemetry radio (57600).  `nidar` / `square_test.sh` pick `ttyTHS0` automatically.
+
+**Missions** (`scripts/square_test.sh`, only MAVROS + lidar + SLAM + GCS + the mission run - stop `nidar` first):
+
+| command | flight |
+|---|---|
+| `square_test.sh` | 1 m up, 1 m square clockwise, **right turn at every corner (nose-first)**, back to start, land |
+| `square_test.sh --line` | 1 m up, 1 m forward, back (no turn), land |
+| `square_test.sh --dry-run` | link test: OFFBOARD while **disarmed**, no flight |
+
+Start it, wait for `READY`, arm in Position, flip CH6 to Offboard (or arm/Offboard from the Orin via
+MAVROS).  CH6 up = take over.  Every flight is logged to `~/square_test_<time>.csv`.
+- **Lidar drift correction:** slam_toolbox runs with PX4's flow position as odometry; the corners are
+  fixed to the room and re-projected into PX4's frame (≤ 0.1 m/s, ≤ 0.5 m), so flow drift does not bend
+  the square.  First full square: corners within ~0.15 m, landed 0.19 m from take-off.
+- **Obstacle avoidance:** X500 V2 bubble (prop circle 0.39 m, keep-out 0.64 m): brake, hold, land after
+  15 s blocked; inactive below 0.3 m; target never pushed more than 0.3 m off the plan.
+- **Safety stops → Land:** heading off > 60° for 2 s, climb too slow, safety box, flow lost, lidar lost.
+
+**RC obstacle stop (DJI-style), Position mode:** `obstacle_bridge` sends the 360° lidar to PX4 as
+OBSTACLE_DISTANCE; with `CP_DIST 0.6`, `CP_GUIDE_ANG 0`, `MPC_POS_MODE 3` PX4 **will not move the drone
+towards an obstacle, whatever the sticks command** (it is not pushed back; other directions stay free).
+Not available in Altitude / Stabilized / Acro.
+
+**Lidar:** RPLidar S3 mounted with its triangle towards the nose → `/scan` +x points backwards →
+`lidar_yaw = 180°` (sensors.launch.py).  It must sit above every part of the drone (props, Orin, GPS
+mast): the GCS map shows the live scan fan, blind sectors and the % of beams returning.
+A footprint self-filter (X500 V2 plate, arms, 10" props + flex margin) removes the drone's own returns.
+
+**GCS** draws the X500 V2 to scale with both bubbles, the live lidar scan, and the SLAM map (lidar-only
+SLAM when no D455 is connected).
+
 ## 7. How it works
 
 ### Sensor fusion (flying without GPS, without drift)
@@ -286,8 +324,9 @@ flow-velocity fusion and rangefinder outlier filter are ported in `fusion.py`.
 ### Navigation and obstacle avoidance
 - **Exploration**: frontier-based on the live SLAM map (nearest reachable unexplored edge, with turn penalty and
   hysteresis).
-- **Planning**: A\* on a 0.10 m grid; never closer than 0.30 m to a wall; cost pulls the path to the corridor
-  centre; replans every 0.7 s.
+- **Planning**: A\* on a 0.10 m grid; drone centre never closer than 0.34 m to a wall (X500 V2 side reach 0.304 m);
+  path shortcuts keep ≥ 0.40 m so props never clip corners; cost pulls the path to the corridor centre; replans every 0.7 s.
+- **Spins** (camera coverage) only where every wall is ≥ 0.43 m away – a full turn sweeps the 0.377 m prop circle.
 - **Heading**: snapped to the maze axes (smaller footprint in 1 m corridors, camera looks down corridors).
 - **Reactive layer** (every control cycle, on raw lidar): brakes so the drone can always stop before contact,
   and pushes away from close walls.
@@ -355,7 +394,7 @@ Most important:
 | `cell_size`, `start_col`, `start_row`, `start_off_x/y`, `grid_yaw_deg`, `flip_rows` | 1.0, 0, 0, 0.5, 0.5, 0, false | arena grid labelling |
 | `nidar_flight.target_alt` | 1.2 m | cruise height (ceiling 2.44 m) |
 | `nidar_navigator.v_max` | 0.55 m/s | cruise speed |
-| `r_hard` / `nidar_navigator.r_swept` | 0.30 / 0.36 m | wall clearance / drone radius – **set from the real prop envelope** |
+| `r_hard` / `nidar_navigator.r_swept` / `path_min_clear` / `spin_min_clear` | 0.34 / 0.39 / 0.40 / 0.43 m | X500 V2 + 10" props: centre-to-wall limit / prop circle / corner clearance / room needed to spin. **Prop guards add to the reach – raise all four by the guard thickness** |
 | `nidar_mission.camera_range` | 3.5 m | how far your YOLO reliably detects |
 | `nidar_survivors.target_labels` | `[""]` (all) | YOLO class names that are survivors |
 | `nidar_fusion.range_topic` | `/mavros/distance_sensor/rangefinder_pub` | check with `ros2 topic list \| grep distance` |
@@ -420,5 +459,6 @@ on your firmware, MAVROS topic names on your setup, sensor driver arguments on F
 Follow the bench test and flight-test ladder in `docs/SETUP.md` before the first autonomous flight.
 
 **Open items:**
-- Prop envelope: assumed 0.5 m square; 1.0 m corridors leave little margin. Set `r_swept` / `r_hard` once known.
+- X500 V2 in 1 m corridors: 0.196 m prop-to-wall gap each side when centred and aligned, 0.123 m while turning.
+  Position hold must stay within ~10 cm; prop guards eat into this (add their thickness to the four clearances).
 - Grid cell size: the brief doesn't give one; `cell_size: 1.0` is our default.

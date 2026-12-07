@@ -61,6 +61,11 @@ def mat_to_quat(R):
     return tuple(q)
 
 
+# Airframe footprint: Holybro X500 V2 (500 mm wheelbase) with 1045 (10") props, X layout
+ARM = 0.25          # motor distance from centre (m)
+PROP_R = 0.127      # prop radius (m)
+_MOTORS = [(ARM * math.cos(a), ARM * math.sin(a)) for a in (math.pi / 4, 3 * math.pi / 4, -3 * math.pi / 4, -math.pi / 4)]
+
 class FakeWorld(Node):
     def __init__(self, cells, seed, fusion=False):
         super().__init__("fake_world")
@@ -87,6 +92,7 @@ class FakeWorld(Node):
         self.state_t = 0.0
         self.collisions = 0
         self.min_wall = 9.0
+        self.min_prop = 9.0         # smallest prop-tip-to-wall gap seen in flight (m)
         self.start = (self.x, self.y)
         self.seen_ids = set()
 
@@ -170,7 +176,7 @@ class FakeWorld(Node):
         ny = self.y + (s * self.vx + c * self.vy) * dt
         ix, iy = int(nx / RES), int(ny / RES)
         moved = (0.0, 0.0)
-        if 0 <= ix < self.S and 0 <= iy < self.S and self.dist[iy, ix] < 0.18:
+        if self.prop_clear(nx, ny, self.yaw) < 0.0:      # any prop disk touches a wall
             self.collisions += 1
             self.vx = self.vy = 0.0
         else:
@@ -184,6 +190,7 @@ class FakeWorld(Node):
         ix, iy = int(self.x / RES), int(self.y / RES)
         if flying and 0 <= ix < self.S and 0 <= iy < self.S:
             self.min_wall = min(self.min_wall, float(self.dist[iy, ix]))
+            self.min_prop = min(self.min_prop, self.prop_clear(self.x, self.y, self.yaw))
         if self.fusion:
             return
         tf = TransformStamped()
@@ -349,9 +356,21 @@ class FakeWorld(Node):
         self.depth_pub.publish(im)
         self.det_pub.publish(dets)
 
+    def prop_clear(self, x, y, yaw):
+        """Smallest gap between any of the 4 prop disks and a wall (m); < 0 = strike."""
+        c, s = math.cos(yaw), math.sin(yaw)
+        best = 9.0
+        for mx, my in _MOTORS:
+            px, py = x + c * mx - s * my, y + s * mx + c * my
+            ix, iy = int(px / RES), int(py / RES)
+            if not (0 <= ix < self.S and 0 <= iy < self.S):
+                return -1.0
+            best = min(best, float(self.dist[iy, ix]) - PROP_R)
+        return best
+
     def report(self):
         self.get_logger().info(f"[world] state={self.state} pos=({self.x:.2f},{self.y:.2f}) "
-                               f"collisions={self.collisions} min_wall={self.min_wall:.2f}m "
+                               f"collisions={self.collisions} min_wall={self.min_wall:.2f}m min_prop_gap={self.min_prop:.3f}m "
                                f"home_dist={math.hypot(self.x - self.start[0], self.y - self.start[1]):.2f}m"
                                + (f" loc_err_mean={self.err_sum / max(1, self.err_n):.3f}m loc_err_max={self.err_max:.3f}m"
                                   f" odom_yaw_drift_max={math.degrees(getattr(self, 'odom_yaw_err', 0.0)):.2f}deg"

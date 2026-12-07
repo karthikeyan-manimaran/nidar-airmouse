@@ -29,16 +29,19 @@ def generate_launch_description():
         "queue_size": 10,
         "wait_for_transform": 0.2,
         # rtabmap parameters are strings
-        "Odom/Strategy": "0",              # frame-to-map
+        # frame-to-frame + KLT optical flow: ~3-4x cheaper than frame-to-map feature matching.
+        # nidar_fusion only uses VO *increments* (SLAM removes drift), so F2F accuracy is enough.
+        "Odom/Strategy": "1",              # frame-to-frame
+        "Vis/CorType": "1",                # optical-flow correspondences (KLT) instead of descriptor matching
         "Odom/ResetCountdown": "1",        # auto-restart after being lost (fusion handles the frame change)
         "Odom/GuessMotion": "true",
         "Vis/FeatureType": "8",            # GFTT/ORB: fast on ARM
-        "Vis/MaxFeatures": "600",
+        "Vis/MaxFeatures": "400",
         "Vis/MinInliers": "15",
         "Vis/MaxDepth": "6.0",             # D455 depth is poor beyond ~6 m
         "Vis/CorNNDR": "0.8",
         "Reg/Force3DoF": "false",
-        "OdomF2M/MaxSize": "1500",
+        "OdomF2M/MaxSize": "1000",
     }
     return LaunchDescription([
         Node(package=_rtabmap_pkg(), executable="rgbd_odometry", name="vo", output="screen",

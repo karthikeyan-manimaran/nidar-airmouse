@@ -131,3 +131,36 @@ def test_compass_bounds_yaw_drift():
     # even with a broken VO (1 deg/s yaw drift) the compass keeps yaw bounded
     ekf, errs = _yaw_sim(compass=True, vo_drift_dps=1.0)
     assert math.degrees(max(errs[len(errs) // 4:])) < 4.0
+
+
+def test_x500_footprint_self_filter():
+    import math
+    import numpy as np
+    from nidar_nav.footprint import Footprint, filter_scan
+    fp = Footprint()
+    assert abs(fp.radius - 0.377) < 1e-6                       # X500 V2 + 10" props
+    # prop disc of the rear-right motor (-135 deg) is "the drone"; a wall 0.6 m away is not
+    mx, my = 0.25 * math.cos(math.radians(-135)), 0.25 * math.sin(math.radians(-135))
+    assert fp.contains(mx, my) and fp.contains(mx + 0.1, my)
+    assert not fp.contains(0.6, 0.0) and not fp.contains(0.0, 0.45)
+    # between two arms (0 deg) at 0.30 m there is no drone: must NOT be filtered
+    assert not fp.contains(0.30, 0.0)
+    ang = np.radians([-150.0, -135.0, 0.0, 90.0])
+    r, n = filter_scan([0.32, 0.30, 0.30, 2.0], ang, fp)
+    assert n == 2 and np.isinf(r[0]) and np.isinf(r[1]) and r[2] == 0.30 and r[3] == 2.0
+
+
+def test_obstacle_bridge_frd_bins():
+    """Lidar mounted backwards (yaw pi): a wall 1 m in FRONT of the drone must land in PX4 bin 0,
+    an obstacle 2 m to the drone's RIGHT in bin 18 (90 deg clockwise), no return -> max+0.01."""
+    import math
+    import numpy as np
+    from nidar_nav.obstacle_bins import scan_to_frd_bins
+    # laser frame: drone front = laser 180 deg (mounted backwards); drone right = body -90 deg FLU = laser 90 deg
+    ang = np.radians([180.0, 90.0, 0.0])
+    r = [1.0, 2.0, float("inf")]
+    bins = scan_to_frd_bins(r, ang, math.pi, 0.2, 12.0)
+    assert abs(bins[0] - 1.0) < 1e-9          # nose
+    assert abs(bins[18] - 2.0) < 1e-9         # right, 90 deg clockwise
+    assert abs(bins[36] - 12.01) < 1e-9       # tail: laser 0 deg had no return
+    assert np.sum(bins < 12.0) == 2

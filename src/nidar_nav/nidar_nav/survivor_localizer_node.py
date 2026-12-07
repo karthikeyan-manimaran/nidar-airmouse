@@ -77,19 +77,22 @@ class SurvivorLocalizer(Node):
                               flip_rows=g("flip_rows"))
         self.have_origin = False
         self.K = None
-        self.depths = collections.deque(maxlen=6)   # (stamp_sec, metres array, frame_id)
+        self.depths = collections.deque(maxlen=6)   # (stamp_sec, raw Image msg, frame_id) - converted on use
+        self.depth_sub = None                       # only subscribed while a detector publishes
+        self.depth_topic = g("depth_topic")
+        self.det_topic = g("detections_topic")
 
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self, spin_thread=False)
 
         self.create_subscription(CameraInfo, g("info_topic"), self.on_info, QOS_SENSOR)
-        self.create_subscription(Image, g("depth_topic"), self.on_depth, QOS_SENSOR)
         self.create_subscription(DetectionArray, g("detections_topic"), self.on_det, QOS_RELIABLE)
         self.create_subscription(PoseStamped, "/nidar/start_pose", self.on_start, QOS_LATCHED)
         self.create_subscription(LaserScan, "/scan", self.on_scan, QOS_SENSOR)
         self.pub = self.create_publisher(SurvivorArray, "/nidar/survivors", QOS_LATCHED)
         self.mk_pub = self.create_publisher(MarkerArray, "/nidar/survivor_markers", QOS_RELIABLE)
         self.create_timer(1.0, self.housekeeping)
+        self.update_depth_sub()
         self.publish()
         self.get_logger().info("survivor localizer up")
 
@@ -100,11 +103,19 @@ class SurvivorLocalizer(Node):
         self.K = (m.k[0], m.k[4], m.k[2], m.k[5])          # fx fy cx cy
 
     def on_depth(self, m: Image):
-        try:
-            self.depths.append((stamp_to_sec(m.header.stamp),
-                                depth_to_metres(image_to_numpy(m), m.encoding), m.header.frame_id))
-        except ValueError as e:
-            self.get_logger().error(str(e), throttle_duration_sec=5.0)
+        # just keep the message; the float conversion happens only for frames that get a detection
+        self.depths.append((stamp_to_sec(m.header.stamp), m, m.header.frame_id))
+
+    def update_depth_sub(self):
+        """Depth images cost CPU in Python: take them only while YOLO is running."""
+        want = self.count_publishers(self.det_topic) > 0
+        if want and self.depth_sub is None:
+            self.depth_sub = self.create_subscription(Image, self.depth_topic, self.on_depth, QOS_SENSOR)
+            self.get_logger().info("detector found -> depth subscription on")
+        elif not want and self.depth_sub is not None:
+            self.destroy_subscription(self.depth_sub)
+            self.depth_sub = None
+            self.depths.clear()
 
     def on_start(self, m: PoseStamped):
         self.grid.set_origin(m.pose.position.x, m.pose.position.y, yaw_from_quat(m.pose.orientation))
@@ -128,6 +139,7 @@ class SurvivorLocalizer(Node):
         self.scan_t = self.now()
 
     def housekeeping(self):
+        self.update_depth_sub()
         self.tracker.prune(self.now())
 
     # ------------------------------------------------------------------
@@ -135,8 +147,13 @@ class SurvivorLocalizer(Node):
         if self.K is None or not self.depths or not msg.detections:
             return
         t_img = stamp_to_sec(msg.header.stamp)
-        ts, depth, frame = min(self.depths, key=lambda d: abs(d[0] - t_img))
+        ts, dmsg, frame = min(self.depths, key=lambda d: abs(d[0] - t_img))
         if abs(ts - t_img) > 0.3:
+            return
+        try:
+            depth = depth_to_metres(image_to_numpy(dmsg), dmsg.encoding)
+        except ValueError as e:
+            self.get_logger().error(str(e), throttle_duration_sec=5.0)
             return
         fx, fy, cx, cy = self.K
         try:

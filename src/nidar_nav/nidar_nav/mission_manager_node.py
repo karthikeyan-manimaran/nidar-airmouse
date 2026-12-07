@@ -45,7 +45,7 @@ class MissionManager(Node):
         d("map_frame", "map")
         d("base_frame", "base_link")
         d("plan_factor", 2)
-        d("r_hard", 0.30)
+        d("r_hard", 0.34)
         d("time_limit_s", 30 * 60.0)            # rules: 30 min from take-off
         d("time_margin_s", 90.0)                # safety margin on top of the return estimate
         d("avg_return_speed", 0.35)             # m/s, pessimistic
@@ -63,6 +63,7 @@ class MissionManager(Node):
         d("spin_min_new_cells", 45)             # 0.1 m cells (=0.45 m^2) not yet seen
         d("spin_done_cells", 12)                # end a spin early below this many unseen cells
         d("spin_min_travel", 1.3)               # m between spins
+        d("spin_min_clear", 0.43)               # only spin where walls are >= this far (props reach r_swept)
         d("coverage_min_cluster", 25)           # cells (0.25 m^2) of never-seen floor worth a detour
         d("land_at_exit", True)
         d("exit_tol", 0.35)
@@ -102,6 +103,7 @@ class MissionManager(Node):
         self.spin_min_new = int(g("spin_min_new_cells"))
         self.spin_done = int(g("spin_done_cells"))
         self.spin_min_travel = g("spin_min_travel")
+        self.spin_min_clear = g("spin_min_clear")
         self.cov_min_cluster = int(g("coverage_min_cluster"))
         self.land_at_exit = g("land_at_exit")
         self.exit_tol = g("exit_tol")
@@ -129,6 +131,7 @@ class MissionManager(Node):
         self.pose_ok = False
         self.slam_lost_since = None
         self.map_msg = None
+        self.map_t = -1e9           # arrival time of the last SLAM map (lidar alive)
         self.flight_status = "DISCONNECTED"
         self.nav_status = "IDLE"
         self.batt_pct = float("nan")
@@ -221,6 +224,7 @@ class MissionManager(Node):
     # ----------------------------------------------------------- callbacks
     def on_map(self, m):
         self.map_msg = m
+        self.map_t = self.now()
 
     def on_nav_status(self, m):
         # ignore status messages that were already in flight when we sent a command
@@ -412,13 +416,15 @@ class MissionManager(Node):
 
         if self.nav_status == "REACHED" and self.goal_kind == "coverage" and self.pending_spin:
             self.pending_spin = False
-            self.last_spin_xy = robot
-            self.nav_cmd("spin")
-            self.nav_status = "SPINNING"
-            return
+            if self.room_to_spin(gm, cm, robot):
+                self.last_spin_xy = robot
+                self.nav_cmd("spin")
+                self.nav_status = "SPINNING"
+                return
+            self.get_logger().info("coverage spin skipped: too close to a wall for the props")
 
         # --- spin to scan the room if lots of floor is still unseen from here
-        if self.spin_enable and self.should_spin(gm, robot):
+        if self.spin_enable and self.should_spin(gm, robot) and self.room_to_spin(gm, cm, robot):
             self.get_logger().info("spin scan")
             self.last_spin_xy = robot            # prevent re-trigger spam
             self.nav_cmd("spin")
@@ -458,6 +464,14 @@ class MissionManager(Node):
         if self.nav_status == "MOVING" and self.goal_kind == "coverage":
             return
         self.begin_return("map complete, nothing left to explore")
+
+    def room_to_spin(self, gm, cm, robot):
+        """True if a full yaw turn here keeps the propeller circle (r_swept) off every wall.
+        In a 1 m corridor the drone only fits with its arms aligned to the walls."""
+        r, c = gm.w2c(*robot)
+        if not (0 <= r < cm.dist.shape[0] and 0 <= c < cm.dist.shape[1]):
+            return False
+        return float(cm.dist[r, c]) >= self.spin_min_clear
 
     def should_spin(self, gm, robot):
         if self.last_spin_xy is not None and \
@@ -545,7 +559,8 @@ class MissionManager(Node):
         m.survivors_found = len(self.survivors)
         m.explored_area_m2 = float(self.explored_area)
         m.frontiers_remaining = int(self.n_frontiers)
-        m.slam_ok = self.pose is not None
+        # slam_toolbox publishes an identity map->odom before any scan: also require a fresh map
+        m.slam_ok = self.pose is not None and self.now() - self.map_t < 5.0
         if self.pose is not None:
             m.drone_position = Point(x=self.pose[0], y=self.pose[1], z=0.0)
             m.drone_cell = self.grid.label_of(self.pose[0], self.pose[1]) if self.start_pose else "-"

@@ -97,7 +97,7 @@ Fix, in this order, if wrong: lidar orientation (`lidar_yaw`) → mount offsets 
 5. **Full maze mock-up** with dummies, timed, full GCS. Tune `camera_range`, `spin_min_new_cells`, `min_score`, `min_hits`, `target_labels`.
 
 ### Lidar self-hits
-If the scan shows returns at < 0.3 m from the centre that are your own frame/props, slam_toolbox maps them as obstacles and the
+If the scan shows returns at < 0.4 m from the centre (X500 V2 props reach 0.377 m) that are your own frame/props, slam_toolbox maps them as obstacles and the
 reactive layer brakes. Raise the lidar, or add a `laser_filters` box filter, or increase `range_min` on the driver.
 
 ## 6. Interfaces (for reference / debugging)

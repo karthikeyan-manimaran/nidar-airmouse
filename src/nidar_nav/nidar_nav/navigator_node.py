@@ -23,6 +23,7 @@ from std_msgs.msg import Float32, String
 from .costmap import build_costmap, grid_from_occupancy
 from .grid_utils import wrap_pi
 from .planner import astar, nearest_traversable, shortcut
+from .footprint import Footprint
 from .reactive import ReactiveParams, reactive_filter
 from .ros_util import (QOS_LATCHED, QOS_RELIABLE, QOS_SENSOR,
                        transform_to_matrix, yaw_from_quat)
@@ -35,8 +36,8 @@ class Navigator(Node):
         d("map_frame", "map")
         d("base_frame", "base_link")
         d("plan_factor", 2)               # slam res 0.05 * 2 = 0.10 m planning grid
-        d("r_hard", 0.30)                 # never plan closer than this to a wall (m)
-        d("path_min_clear", 0.33)         # shortcutting never cuts closer than this
+        d("r_hard", 0.34)                 # never plan closer than this to a wall (m)
+        d("path_min_clear", 0.40)         # shortcutting never cuts closer than this
         d("v_max", 0.55)
         d("v_min_move", 0.12)
         d("accel", 0.5)                   # braking decel used for speed profile (m/s^2)
@@ -54,7 +55,9 @@ class Navigator(Node):
         d("depth_stop_enable", True)
         d("stuck_time", 5.0)
         d("stuck_dist", 0.10)
-        d("r_swept", 0.36)
+        d("bubble_radius", 0.39)          # drone bubble (prop circle), see nidar.yaml
+        d("bubble_margin", 0.25)          # keep-out margin around it
+        d("self_filter", 0.25)            # ignore lidar returns closer than this (own frame)
         d("scan_range_max", 1.5)          # only use returns within this range for reaction
 
         g = lambda n: self.get_parameter(n).value
@@ -74,7 +77,10 @@ class Navigator(Node):
         self.depth_timeout, self.depth_stop = g("depth_timeout"), g("depth_stop_enable")
         self.stuck_time, self.stuck_dist = g("stuck_time"), g("stuck_dist")
         self.scan_range_max = g("scan_range_max")
-        self.rp = ReactiveParams(r_swept=g("r_swept"))
+        self.self_filter = g("self_filter")
+        self.fp = Footprint()                     # X500 V2 shape: drop lidar hits on the drone itself
+        self.rp = ReactiveParams(r_swept=g("bubble_radius"), stop_margin=g("bubble_margin"),
+                                 rep_dist=g("bubble_margin") + 0.10)
 
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self, spin_thread=False)
@@ -134,14 +140,15 @@ class Navigator(Node):
             self.laser_to_base = transform_to_matrix(tf)
         r = np.asarray(m.ranges, dtype=np.float32)
         ang = m.angle_min + np.arange(r.size) * m.angle_increment
-        ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < self.scan_range_max)
+        ok = np.isfinite(r) & (r > max(m.range_min, self.self_filter)) & (r < self.scan_range_max)
         if not ok.any():
             self.scan_pts = np.zeros((0, 2))
             self.scan_t = self.now()
             return
         p = np.stack([r[ok] * np.cos(ang[ok]), r[ok] * np.sin(ang[ok]), np.zeros(ok.sum()), np.ones(ok.sum())])
         pb = self.laser_to_base @ p
-        self.scan_pts = pb[:2].T
+        pts = pb[:2].T
+        self.scan_pts = pts[~self.fp.contains(pts[:, 0], pts[:, 1])]
         self.scan_t = self.now()
 
     def on_depth(self, m: Float32):

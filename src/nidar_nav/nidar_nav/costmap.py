@@ -80,7 +80,7 @@ class CostMap:
         return ~np.isfinite(self.cost)
 
 
-def build_costmap(gm: GridMap, r_hard: float = 0.30, soft_w: float = 6.0,
+def build_costmap(gm: GridMap, r_hard: float = 0.34, soft_w: float = 6.0,
                   soft_decay: float = 0.25, robot_xy=None,
                   robot_relax: float = 0.35) -> CostMap:
     """Blocked: occupied, unknown, or closer than r_hard to an obstacle.
