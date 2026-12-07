@@ -30,3 +30,11 @@
         frame_id: "rangefinder"
         field_of_view: 0.0
         send_tf: false
+
+# Lidar -> PX4 collision prevention (nidar obstacle_bridge publishes /mavros/obstacle/send).
+# The bridge sends the 72 sectors RELATIVE TO THE NOSE, clockwise.  MAVROS' default frame is GLOBAL,
+# which PX4 reads as sector 0 = NORTH: the obstacle picture is then rotated by the drone's heading
+# (seen in flight: could not move AWAY from an obstacle).  BODY_FRD = relative to the nose.
+/mavros/obstacle:
+  ros__parameters:
+    mav_frame: BODY_FRD

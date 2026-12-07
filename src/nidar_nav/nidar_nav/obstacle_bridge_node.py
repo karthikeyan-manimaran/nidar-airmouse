@@ -7,8 +7,10 @@ plugin (/mavros/obstacle/send).  PX4 then stops / slides the drone before obstac
 POSITION mode whatever the sticks do (CP_DIST, MPC_POS_MODE 0 or 3 on PX4 1.14 - see
 docs/px4_params.txt).
 
-Frames: MAVROS copies the LaserScan array straight into OBSTACLE_DISTANCE with
-frame BODY_FRD (angles CLOCKWISE from the nose), so the conversion is done here:
+Frames: MAVROS copies the LaserScan array straight into OBSTACLE_DISTANCE; its frame comes from the
+plugin parameter /mavros/obstacle mav_frame, which MUST be BODY_FRD (set in config/mavros_px4.yaml -
+the MAVROS default GLOBAL makes PX4 read sector 0 as NORTH).  BODY_FRD = angles CLOCKWISE from the
+nose, so the conversion is done here:
   laser angle (CCW, laser frame) + lidar mounting yaw -> body FLU angle (CCW from nose)
   -> FRD angle = -FLU angle -> bin = round(FRD / 5 deg) mod 72, keep the nearest return.
 A bin with no return is sent as max_distance + 1 cm ("no obstacle", MAVLink convention).
@@ -18,6 +20,8 @@ import math
 import numpy as np
 import rclpy
 import tf2_ros
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
@@ -46,9 +50,36 @@ class ObstacleBridge(Node):
         self.sent = 0
         self.create_timer(10.0, lambda: self.get_logger().info(f"OBSTACLE_DISTANCE sent: {self.sent} in 10 s",
                                                                throttle_duration_sec=60.0))
+        # make sure MAVROS tags the message BODY_FRD (its default GLOBAL = sectors relative to NORTH)
+        self.frame_ok = False
+        self.param_cli = self.create_client(SetParameters, "/mavros/obstacle/set_parameters")
+        self.create_timer(2.0, self.ensure_body_frame)
         self.get_logger().info("lidar -> PX4 collision prevention bridge up")
 
+    def ensure_body_frame(self):
+        if self.frame_ok or not self.param_cli.service_is_ready():
+            return
+        req = SetParameters.Request()
+        req.parameters = [Parameter(name="mav_frame", value=ParameterValue(
+            type=ParameterType.PARAMETER_STRING, string_value="BODY_FRD"))]
+        fut = self.param_cli.call_async(req)
+
+        def done(f):
+            try:
+                ok = all(r.successful for r in f.result().results)
+            except Exception:
+                ok = False
+            if ok:
+                self.frame_ok = True
+                self.get_logger().info("MAVROS obstacle frame = BODY_FRD (sectors relative to the nose)")
+            else:
+                self.get_logger().error("could not set /mavros/obstacle mav_frame=BODY_FRD - PX4 would read the "
+                                        "sectors relative to NORTH", throttle_duration_sec=10.0)
+        fut.add_done_callback(done)
+
     def on_scan(self, m: LaserScan):
+        if not self.frame_ok:
+            return                                 # never send with the wrong (north-relative) frame
         if self.lidar_yaw is None:
             try:
                 tf = self.tf_buffer.lookup_transform(self.base_frame, m.header.frame_id, Time())

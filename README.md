@@ -262,7 +262,9 @@ MAVROS).  CH6 up = take over.  Every flight is logged to `~/square_test_<time>.c
 **RC obstacle stop (DJI-style), Position mode:** `obstacle_bridge` sends the 360° lidar to PX4 as
 OBSTACLE_DISTANCE; with `CP_DIST 0.6`, `CP_GUIDE_ANG 0`, `MPC_POS_MODE 3` PX4 **will not move the drone
 towards an obstacle, whatever the sticks command** (it is not pushed back; other directions stay free).
-Not available in Altitude / Stabilized / Acro.
+Not available in Altitude / Stabilized / Acro.  The message is tagged BODY_FRD (sectors relative to the
+nose; MAVROS' default GLOBAL rotated the picture with the heading so moving *away* was blocked), and
+`CP_GO_NO_DATA 1` keeps the sticks free whenever the Orin is not sending.
 
 **Lidar:** RPLidar S3 mounted with its triangle towards the nose → `/scan` +x points backwards →
 `lidar_yaw = 180°` (sensors.launch.py).  It must sit above every part of the drone (props, Orin, GPS

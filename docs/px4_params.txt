@@ -81,7 +81,12 @@ MPC_XY_VEL_D_ACC    0.2
 CP_DIST             0.60     # m from the drone CENTRE (lidar) -> X500 prop tips stop ~0.22 m from the wall
 CP_DELAY            0.2      # s  sensor + estimation delay
 CP_GUIDE_ANG        0        # deg 0 = just block (no sliding along walls); 30 = guide around
-CP_GO_NO_DATA       0        # don't fly into directions without lidar data
+CP_GO_NO_DATA       1        # 1: without lidar data (Orin stack not running) CP simply does nothing and the
+                             #    sticks work normally.  0 would block EVERY direction (felt as 'cannot move').
+                             #    With the 360 deg lidar running every sector has data anyway.
+#   MAVROS must tag the message BODY_FRD (config/mavros_px4.yaml, /mavros/obstacle mav_frame) - its default
+#   GLOBAL makes PX4 read the sectors relative to NORTH: the picture rotates with the heading and moving
+#   AWAY from an obstacle gets blocked.  obstacle_bridge sets/checks it and only sends once confirmed.
 #   Check: QGC MAVLink Inspector shows OBSTACLE_DISTANCE; push towards a wall in Position mode -> it stops.
 
 # --- failsafes (rules: low battery, command-link loss, geofence, abort, recall) ---
