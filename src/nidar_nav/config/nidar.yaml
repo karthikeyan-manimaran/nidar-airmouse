@@ -111,14 +111,22 @@ nidar_mission:
     fence_y_min: -16.5
     fence_y_max: 16.5
 
+# ---- survivor detector (YOLO26s-seg, models/NIDAR_survivor_FINAL_stageB.pt) ----------------
+nidar_yolo:
+  ros__parameters:
+    task: segment
+    conf: 0.35              # whole_body + head / torso / limb; the localizer keeps whole_body >= 0.5
+    imgsz: 640
+    max_rate_hz: 12.0
+
 # ---- survivor localisation -------------------------------------------------
 nidar_survivors:
   ros__parameters:
     depth_topic: /camera/aligned_depth_to_color/image_raw
     info_topic: /camera/color/camera_info
-    target_labels: [""]     # e.g. ["person", "dummy"]; [""] accepts every class
-    min_score: 0.55
-    min_hits: 3             # distinct frames needed before a survivor is "confirmed"
+    target_labels: ["whole_body"]   # NIDAR survivor detector: the whole-body BOX locates a person
+    min_score: 0.5          # README rule: whole_body >= 0.5 ...
+    min_hits: 3             # ... in 3-5 frames (distinct frames before a survivor is "confirmed")
     merge_radius: 0.6       # two detections closer than this are the same survivor
     max_survivors: 6
     use_lidar: true         # use the RPLidar range on the detection bearing when it agrees with depth

@@ -23,7 +23,7 @@ def generate_launch_description():
         DeclareLaunchArgument("lidar_baud", default_value="1000000"),   # S2/S3 1000000, A1/A2 115200 (nidar.sh auto-detects)
         DeclareLaunchArgument("start_yolo", default_value="false"),
         DeclareLaunchArgument("slam_mode", default_value="odom"),   # lidar_only when no VO/flow odometry
-        DeclareLaunchArgument("yolo_model", default_value="/home/nvidia/models/survivor.engine"),
+        DeclareLaunchArgument("yolo_model", default_value=os.path.expanduser("~/nidar/models/NIDAR_survivor_FINAL_stageB.engine")),
         inc("mavros.launch.py", fcu_url=LC("fcu_url")),
         inc("sensors.launch.py", lidar_port=LC("lidar_port"), lidar_baud=LC("lidar_baud")),
         inc("vo.launch.py"),

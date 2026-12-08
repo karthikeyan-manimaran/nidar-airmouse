@@ -34,6 +34,7 @@ setup(
             "gcs_server = nidar_nav.gcs_server_node:main",
             "yolo_node = nidar_nav.yolo_node:main",
             "square_test = nidar_nav.square_test_node:main",
+            "explore = nidar_nav.explore_node:main",
             "obstacle_bridge = nidar_nav.obstacle_bridge_node:main",
         ],
     },

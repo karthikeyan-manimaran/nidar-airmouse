@@ -72,7 +72,8 @@ echo "[square] Pixhawk link: $FCU_URL"
 # the real node processes (killing the `ros2 run` wrappers alone leaves them running).
 # Patterns are program paths, so they never match this script or the shell that started it.
 NODES=("mavros/mavros_node" "sllidar_ros2/sllidar_node" "slam_toolbox/async_slam_toolbox_node"
-       "lib/nidar_nav/scan_leveler" "lib/nidar_nav/square_test" "lib/nidar_nav/obstacle_bridge")
+       "lib/nidar_nav/scan_leveler" "lib/nidar_nav/square_test" "lib/nidar_nav/obstacle_bridge"
+       "lib/nidar_nav/explore")
 stop_nodes() { for n in "${NODES[@]}"; do pkill -f "$n" 2>/dev/null || true; done; }
 stop_nodes; sleep 2                              # stale nodes from a previous run hold the serial port
 PIDS=()

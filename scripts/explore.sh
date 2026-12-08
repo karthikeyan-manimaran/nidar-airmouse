@@ -1,0 +1,162 @@
+#!/bin/bash
+# =============================================================================
+#  AUTONOMOUS EXPLORATION (no goal): take off to 1 m, explore every reachable
+#  place inside the geofence (lidar frontiers on the live SLAM map + camera
+#  coverage: every room is LOOKED INTO for survivors), fly back, line up on the
+#  take-off pad with lidar SLAM and land on it (precision landing, ~5 cm).
+#  Built for 1.0 m corridors with 1 cm - thick walls.  X500 V2 bubble, SLAM
+#  drift correction of the optical flow.  Map, path, survivors: http://<orin-ip>:8080
+#
+#     ~/nidar/scripts/explore.sh                 explore within 8 m of take-off, max 300 s
+#     ~/nidar/scripts/explore.sh --fence 5 --time 180 --speed 0.25 --alt 1.2
+#     ~/nidar/scripts/explore.sh --no-return     land where exploration ends
+#     ~/nidar/scripts/explore.sh --no-face       keep the take-off heading (no turning along the path)
+#     ~/nidar/scripts/explore.sh --clearance 0.45 hard minimum drone centre -> wall (default 0.42 = prop
+#                                                tips + 4 cm; 1.0 m corridors need <= 0.45)
+#     ~/nidar/scripts/explore.sh --no-camera     no D455 / survivor detection (lidar frontiers only)
+#     ~/nidar/scripts/explore.sh --cam-range 2.5 how far the camera reliably finds a person (default 3.0 m)
+#     ~/nidar/scripts/explore.sh --lidar-yaw 0   lidar triangle facing BACKWARDS (default pi = to the nose)
+#     ~/nidar/scripts/explore.sh --fcu udp://:14540@192.168.0.3:14540   force Ethernet
+#
+#  Runs ONLY MAVROS + RPLidar + SLAM + this mission (stop `nidar` first).  Pilot procedure:
+#    1. props on, drone on the floor in the area to explore, RC on, CH6 UP (Position), kill switch ready
+#    2. run this script, wait for "READY" (GCS already shows the first frontier goal + path)
+#    3. arm in POSITION mode, then flip CH6 DOWN (Offboard)
+#       -> climbs, explores, returns home, precision-lands on the take-off pad
+#    4. take over any time: CH6 UP (Position)  (PX4 collision prevention still active)
+# =============================================================================
+set -e
+WS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+ARGS=()
+FCU_URL=""
+AVOID=1                                     # exploration needs the lidar: always on
+CAMERA=1
+LIDAR_YAW=3.14159
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --auto-arm)  ARGS+=(-p auto_arm:=true); shift ;;
+    --fence)     ARGS+=(-p geofence:="$2"); shift 2 ;;
+    --time)      ARGS+=(-p explore_time:="$2"); shift 2 ;;
+    --alt)       ARGS+=(-p alt:="$2"); shift 2 ;;
+    --speed)     ARGS+=(-p speed:="$2"); shift 2 ;;
+    --no-return) ARGS+=(-p return_home:=false); shift ;;
+    --no-face)   ARGS+=(-p face_travel:=false); shift ;;
+    --clearance) ARGS+=(-p r_hard:="$2"); shift 2 ;;
+    --no-camera) CAMERA=0; ARGS+=(-p coverage:=false); shift ;;
+    --cam-range) ARGS+=(-p camera_range:="$2"); shift 2 ;;
+    --lidar-yaw) ARGS+=(-p lidar_yaw:="$2"); LIDAR_YAW="$2"; shift 2 ;;
+    --fcu)       FCU_URL="$2"; shift 2 ;;
+    -h|--help)   sed -n 2,25p "$0"; exit 0 ;;
+    *) echo "unknown option $1"; exit 1 ;;
+  esac
+done
+
+if pgrep -f "bringup.launch.py" >/dev/null; then
+  echo "[explore] the nidar stack is running - stop it first (Ctrl-C in its terminal)"; exit 1
+fi
+export ROS_LOG_DIR=/dev/shm/roslog          # logs in RAM: spare the SSD
+set +u; source /opt/ros/foxy/setup.bash; source "$WS/install/setup.bash"
+
+# MAVLink bytes arriving on a serial port?  (PX4 TELEM2 -> Orin ttyTHS0 on JetPack 5)
+serial_has_mavlink() {
+  [ -e "$1" ] || return 1
+  stty -F "$1" 921600 raw -echo -crtscts 2>/dev/null || return 1
+  local n
+  n=$(timeout 1.5 head -c 2000 "$1" 2>/dev/null | od -An -tx1 | tr -s ' \n' '\n' | grep -cE '^f[de]$') || true
+  [ "${n:-0}" -ge 5 ]
+}
+
+# Pixhawk link: serial TELEM2 (ttyTHS0) first, Ethernet as fallback
+if [ -z "$FCU_URL" ]; then
+  for d in /dev/ttyTHS0 /dev/ttyTHS1; do serial_has_mavlink "$d" && { FCU_URL="serial://$d:921600"; break; }; done
+  FCU_URL=${FCU_URL:-udp://:14540@192.168.0.3:14540}
+fi
+case "$FCU_URL" in
+  udp*) ip -4 addr show eth0 2>/dev/null | grep -q 192.168.0.10 || sudo ip addr add 192.168.0.10/24 dev eth0 || true
+        ping -c 1 -W 2 192.168.0.3 >/dev/null || { echo "[explore] Pixhawk 192.168.0.3 not reachable - is it powered?"; exit 1; } ;;
+esac
+echo "[explore] Pixhawk link: $FCU_URL"
+
+# the real node processes (killing the `ros2 run` wrappers alone leaves them running).
+# Patterns are program paths, so they never match this script or the shell that started it.
+NODES=("mavros/mavros_node" "sllidar_ros2/sllidar_node" "slam_toolbox/async_slam_toolbox_node"
+       "lib/nidar_nav/scan_leveler" "lib/nidar_nav/square_test" "lib/nidar_nav/obstacle_bridge"
+       "lib/nidar_nav/explore" "lib/nidar_nav/yolo_node" "lib/nidar_nav/survivor_localizer"
+       "realsense2_camera/realsense2_camera_node")
+stop_nodes() { for n in "${NODES[@]}"; do pkill -f "$n" 2>/dev/null || true; done; }
+stop_nodes; sleep 2                              # stale nodes from a previous run hold the serial port
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; stop_nodes; wait 2>/dev/null || true; }
+trap cleanup EXIT
+
+ros2 launch nidar_nav mavros.launch.py fcu_url:="$FCU_URL" > /dev/shm/explore_mavros.log 2>&1 &
+PIDS+=($!)
+
+# RPLidar (obstacle avoidance): find the port and baud (S2/S3 1000000, A3 256000, A1/A2 115200)
+if [ $AVOID -eq 1 ]; then
+  LIDAR=/dev/rplidar; [ -e "$LIDAR" ] || LIDAR=$(ls /dev/ttyUSB* 2>/dev/null | head -1)
+  [ -n "$LIDAR" ] && [ -e "$LIDAR" ] || { echo "[explore] no RPLidar found - exploration needs it"; exit 1; }
+  BAUD=""
+  for b in 1000000 256000 115200; do
+    stty -F "$LIDAR" "$b" raw -echo -crtscts -hupcl 2>/dev/null || continue
+    exec 3<>"$LIDAR"
+    printf '\xa5\x25' >&3; sleep 0.2; timeout 0.3 cat <&3 > /dev/null || true
+    printf '\xa5\x50' >&3
+    r=$(timeout 0.6 head -c 9 <&3 | od -An -tx1 | tr -d ' \n') || true
+    exec 3>&-
+    if [[ "$r" == a55a14* ]]; then BAUD=$b; break; fi
+  done
+  BAUD=${BAUD:-1000000}
+  echo "[explore] RPLidar: $LIDAR @ $BAUD baud"
+  ros2 run sllidar_ros2 sllidar_node --ros-args -p serial_port:="$LIDAR" -p serial_baudrate:="$BAUD" \
+       -p frame_id:=laser -p angle_compensate:=true > /dev/shm/explore_lidar.log 2>&1 &
+  PIDS+=($!)
+  # lidar drift correction: levelled + self-filtered scan -> SLAM (PX4 flow position as odometry)
+  SHARE="$WS/install/nidar_nav/share/nidar_nav/config"
+  ros2 run nidar_nav scan_leveler --ros-args -r __node:=nidar_scan_leveler --params-file "$SHARE/nidar.yaml" \
+       > /dev/shm/explore_leveler.log 2>&1 &
+  PIDS+=($!)
+  ros2 run slam_toolbox async_slam_toolbox_node --ros-args -r __node:=slam_toolbox \
+       --params-file "$SHARE/slam_toolbox.yaml" > /dev/shm/explore_slam.log 2>&1 &
+  PIDS+=($!)
+  echo "[explore] SLAM: on (lidar + PX4 flow odometry) - map, drift correction, frontiers"
+  # lidar -> PX4 collision prevention: protects the drone if you take over in Position mode
+  ros2 run nidar_nav obstacle_bridge --ros-args -r __node:=nidar_obstacle_bridge > /dev/shm/explore_obstacle.log 2>&1 &
+  PIDS+=($!)
+fi
+
+# ground station: live SLAM map + drone (X500 bubble) at http://<orin-ip>:8080 (reuse one that runs)
+if ! ss -ltn 2>/dev/null | grep -q ":8080 "; then
+  ros2 run nidar_nav gcs_server --ros-args -r __node:=nidar_gcs --params-file "$WS/install/nidar_nav/share/nidar_nav/config/nidar.yaml" \
+       > /dev/shm/explore_gcs.log 2>&1 &
+  PIDS+=($!)
+fi
+# survivor detection: D455 + NIDAR survivor detector (YOLO26s-seg) + localizer -> survivors on the GCS map
+if [ $CAMERA -eq 1 ]; then
+  MODEL="$WS/models/NIDAR_survivor_FINAL_stageB.engine"
+  [ -f "$MODEL" ] || MODEL="$WS/models/NIDAR_survivor_FINAL_stageB.pt"
+  if ! lsusb 2>/dev/null | grep -qi "8086:0b5c"; then
+    echo "[explore] no D455 on USB - exploring without survivor detection (camera coverage is still flown)"
+  else
+    ros2 launch nidar_nav sensors.launch.py start_lidar:=false lidar_yaw:="$LIDAR_YAW" > /dev/shm/explore_camera.log 2>&1 &
+    PIDS+=($!)
+    if python3 -c "import ultralytics" 2>/dev/null && [ -f "$MODEL" ]; then
+      [[ "$MODEL" == *.pt ]] && echo "[explore] WARNING: no TensorRT engine - YOLO on the .pt is slow (run scripts/setup_survivor_model.sh)"
+      ros2 run nidar_nav yolo_node --ros-args -r __node:=nidar_yolo --params-file "$SHARE/nidar.yaml" \
+           -p model_path:="$MODEL" > /dev/shm/explore_yolo.log 2>&1 &
+      PIDS+=($!)
+      ros2 run nidar_nav survivor_localizer --ros-args -r __node:=nidar_survivors --params-file "$SHARE/nidar.yaml" \
+           > /dev/shm/explore_survivors.log 2>&1 &
+      PIDS+=($!)
+      echo "[explore] survivor detection: D455 + $(basename "$MODEL") -> survivors on the GCS"
+    else
+      echo "[explore] survivor detector not ready (ultralytics / model missing) - run scripts/setup_survivor_model.sh"
+    fi
+  fi
+fi
+
+IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+echo "[explore] GCS (SLAM map): http://${IP:-<orin-ip>}:8080"
+
+sleep 6
+ros2 run nidar_nav explore --ros-args "${ARGS[@]}"

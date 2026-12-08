@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Adapter: runs YOUR trained YOLO model on the colour stream and publishes
-nidar_msgs/DetectionArray (/nidar/detections).
+"""Adapter: runs the NIDAR survivor detector (YOLO26s-seg, classes whole_body / head / torso / limb,
+models/NIDAR_survivor_FINAL_stageB.pt) on the colour stream and publishes
+nidar_msgs/DetectionArray (/nidar/detections).  Boxes only (the README: the whole-body OUTLINE is weak,
+the BOX is excellent).  survivor_localizer turns `whole_body` boxes seen in >= min_hits frames into
+survivors; head / torso / limb are published too (extra evidence, GCS).
+
+On the Orin export the TensorRT engine ONCE on the Orin itself: scripts/setup_survivor_model.sh
+(model_path *.engine is used when it exists, else the .pt).
 
 If you already have a YOLO ROS node, skip this file and just make it publish
 nidar_msgs/DetectionArray with header.stamp = the source image stamp.
@@ -8,6 +14,8 @@ nidar_msgs/DetectionArray with header.stamp = the source image stamp.
 Needs `pip install ultralytics` (JetPack: use the NVIDIA-built torch wheel), or
 point model_path at a TensorRT .engine exported with `yolo export format=engine half=True`.
 """
+import os
+
 import rclpy
 from nidar_msgs.msg import Detection, DetectionArray
 from rclpy.node import Node
@@ -20,21 +28,27 @@ class YoloNode(Node):
     def __init__(self):
         super().__init__("nidar_yolo")
         d = self.declare_parameter
-        d("model_path", "/home/nvidia/models/survivor.engine")
+        d("model_path", os.path.expanduser("~/nidar/models/NIDAR_survivor_FINAL_stageB.engine"))
+        d("task", "segment")        # the survivor model is a -seg model (TensorRT engines need the task)
         d("image_topic", "/camera/color/image_raw")
-        d("conf", 0.45)
+        d("conf", 0.35)             # publish parts too; the localizer keeps whole_body >= its min_score
         d("imgsz", 640)
-        d("device", 0)
+        d("device", "0")            # "0" = first GPU (Orin), "cpu" for a laptop test
         d("max_rate_hz", 12.0)
         g = lambda n: self.get_parameter(n).value
         from ultralytics import YOLO          # imported late so the rest of the stack runs without it
-        self.model = YOLO(g("model_path"), task="detect")
+        path = g("model_path")
+        if not os.path.exists(path) and path.endswith(".engine") and os.path.exists(path[:-7] + ".pt"):
+            self.get_logger().warn(f"{path} not found - using the .pt (slow; run scripts/setup_survivor_model.sh)")
+            path = path[:-7] + ".pt"
+        self.model = YOLO(path, task=g("task"))
+        self.get_logger().info(f"classes: {self.model.names}")
         self.conf, self.imgsz, self.device = g("conf"), int(g("imgsz")), g("device")
         self.min_dt = 1.0 / g("max_rate_hz")
         self.last = 0.0
         self.pub = self.create_publisher(DetectionArray, "/nidar/detections", 10)
         self.create_subscription(Image, g("image_topic"), self.on_image, QOS_SENSOR)
-        self.get_logger().info(f"YOLO model loaded: {g('model_path')}")
+        self.get_logger().info(f"YOLO model loaded: {path}")
 
     def on_image(self, m: Image):
         t = self.get_clock().now().nanoseconds * 1e-9

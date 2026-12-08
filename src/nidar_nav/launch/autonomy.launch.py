@@ -21,7 +21,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("start_yolo", default_value="false",
                               description="run the bundled ultralytics YOLO adapter"),
-        DeclareLaunchArgument("yolo_model", default_value="/home/nvidia/models/survivor.engine"),
+        DeclareLaunchArgument("yolo_model", default_value=os.path.expanduser("~/nidar/models/NIDAR_survivor_FINAL_stageB.engine")),
         DeclareLaunchArgument("slam_mode", default_value="odom",
                               description="odom (VO/flow odometry) | lidar_only (no odometry: scan matching tracks motion)"),
 

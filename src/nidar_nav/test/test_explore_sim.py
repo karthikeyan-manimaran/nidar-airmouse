@@ -102,11 +102,14 @@ def explore(true_occ, start_xy, r_hard=0.34, max_iter=400):
         walked = 0.0
         for a, b in zip(pts, pts[1:]):
             seg = math.hypot(b[0] - a[0], b[1] - a[1])
+            if walked + seg > 0.8:                   # stop exactly 0.8 m along the path
+                k = (0.8 - walked) / seg
+                pos = (a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1]))
+                traj.append(pos)
+                break
             walked += seg
             pos = b
             traj.append(pos)
-            if walked > 0.8:
-                break
     return est, pos, traj, gm, cm
 
 
@@ -162,3 +165,204 @@ def test_planner_speed_on_arena_sized_grid():
     assert p is not None
     print(f"A* {t_astar*1000:.0f} ms, full Dijkstra {t_dij*1000:.0f} ms (this PC)")
     assert t_dij < 3.0
+
+
+def test_explorer_class_maps_maze_inside_geofence_and_plans_home():
+    """explorer.Explorer (what explore_node flies): X500 r_hard 0.50 needs >= 1.0 m openings
+    (+ ~0.1 m lost to the 0.1 m planning grid), so the maze uses 1.5 m cells (1.4 m corridors)."""
+    from nidar_nav.explorer import ExploreParams, Explorer
+    global P
+    P_old, P = P, 30
+    try:
+        n = 6
+        true_occ = make_maze(n, seed=5, n_rooms=1)
+        S = true_occ.shape[0]
+        start = ((WALL + (P - WALL) / 2) * RES, (WALL + (P - WALL) / 2) * RES)
+        ex = Explorer(ExploreParams(geofence=20.0))
+        ex.home = start
+        est = np.full((S, S), -1, np.int8)
+        pos, yaw, traj, plans = start, 0.0, [start], 0
+        t0 = time.time()
+        for _ in range(500):
+            lidar(true_occ, pos[0], pos[1], est, n=240)
+            gm = ex.grid(est.ravel(), S, S, RES, 0.0, 0.0)
+            pl = ex.plan(gm, pos, yaw)
+            plans += 1
+            if pl.status != "GOAL":
+                break
+            walked, reached = 0.0, True
+            for a, b in zip(pl.path, pl.path[1:]):          # fly 0.5 m, then re-sense + replan (1 s at 0.3 m/s)
+                yaw = math.atan2(b[1] - a[1], b[0] - a[0])
+                seg = math.dist(a, b)
+                if walked + seg > 0.5:
+                    k = (0.5 - walked) / seg
+                    pos = (a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1]))
+                    traj.append(pos)
+                    reached = False
+                    break
+                walked += seg
+                pos = b
+                traj.append(pos)
+            if reached:                  # at the end of the path (stand-off point of the frontier)
+                ex.give_up(pl.goal)
+        dt = time.time() - t0
+        assert pl.status == "DONE", pl.status
+        n_lab, lab = cv2.connectedComponents((~true_occ).astype(np.uint8), connectivity=4)
+        comp = lab == lab[int(start[1] / RES), int(start[0] / RES)]
+        frac = ((est == 0) & comp).sum() / comp.sum()
+        assert frac > 0.95, f"mapped only {frac:.1%}"
+        dist_true = cv2.distanceTransform((~true_occ).astype(np.uint8), cv2.DIST_L2, 5) * RES
+        worst = 9.0
+        for (x0, y0), (x1, y1) in zip(traj, traj[1:]):
+            k = max(2, int(math.dist((x0, y0), (x1, y1)) / RES) * 2)
+            xs = (np.linspace(x0, x1, k) / RES).astype(int)
+            ys = (np.linspace(y0, y1, k) / RES).astype(int)
+            worst = min(worst, float(dist_true[ys, xs].min()))
+        assert worst > 0.45, f"path came within {worst:.2f} m of a wall (X500 bubble 0.44)"
+        gm = ex.grid(est.ravel(), S, S, RES, 0.0, 0.0)
+        home = ex.plan_to(gm, pos, start)
+        assert home.status == "GOAL" and math.dist(home.path[-1], start) < 0.3
+        print(f"Explorer: {frac:.1%} mapped, {plans} plans in {dt:.1f}s, min wall {worst:.2f} m, "
+              f"home path {home.length:.1f} m")
+    finally:
+        P = P_old
+
+
+def test_explorer_geofence_limits_exploration():
+    """Open 20x20 m hall, geofence 3 m: exploration ends without leaving the circle."""
+    from nidar_nav.explorer import ExploreParams, Explorer
+    S = 400
+    true_occ = np.zeros((S, S), bool)
+    true_occ[:2, :] = true_occ[-2:, :] = true_occ[:, :2] = true_occ[:, -2:] = True
+    start = (10.0, 10.0)
+    ex = Explorer(ExploreParams(geofence=3.0))
+    ex.home = start
+    est = np.full((S, S), -1, np.int8)
+    pos = start
+    for _ in range(100):
+        lidar(true_occ, pos[0], pos[1], est, rng_m=4.0, n=240)
+        pl = ex.plan(ex.grid(est.ravel(), S, S, RES, 0.0, 0.0), pos, 0.0)
+        if pl.status != "GOAL":
+            break
+        assert all(math.dist(p, start) <= 3.0 + 0.15 for p in pl.path)
+        pos = pl.path[-1]
+        ex.give_up(pl.goal)
+    assert pl.status == "DONE"
+
+
+def _explore_with_explorer(true_occ, start, step=0.5, max_plans=600):
+    from nidar_nav.explorer import ExploreParams, Explorer
+    S = true_occ.shape[0]
+    ex = Explorer(ExploreParams(geofence=30.0))
+    ex.home = start
+    est = np.full((S, S), -1, np.int8)
+    pos, yaw, traj = start, 0.0, [start]
+    pl = None
+    for _ in range(max_plans):
+        lidar(true_occ, pos[0], pos[1], est, rng_m=10.0, n=720)
+        pl = ex.plan(ex.grid(est.ravel(), S, S, RES, 0.0, 0.0), pos, yaw)
+        if pl.status != "GOAL":
+            break
+        walked, reached = 0.0, True
+        for a, b in zip(pl.path, pl.path[1:]):
+            yaw = math.atan2(b[1] - a[1], b[0] - a[0])
+            seg = math.dist(a, b)
+            if walked + seg > step:
+                k = (step - walked) / seg
+                pos = (a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1]))
+                traj.append(pos)
+                reached = False
+                break
+            walked += seg
+            pos = b
+            traj.append(pos)
+        if reached:
+            ex.give_up(pl.goal)
+    return ex, est, pos, traj, pl
+
+
+def _min_wall(traj, true_occ):
+    dist_true = cv2.distanceTransform((~true_occ).astype(np.uint8), cv2.DIST_L2, 5) * RES - RES / 2
+    worst = 9.0
+    for (x0, y0), (x1, y1) in zip(traj, traj[1:]):
+        k = max(2, int(math.dist((x0, y0), (x1, y1)) / RES) * 3)
+        xs = (np.linspace(x0, x1, k) / RES).astype(int)
+        ys = (np.linspace(y0, y1, k) / RES).astype(int)
+        worst = min(worst, float(dist_true[ys, xs].min()))
+    return worst
+
+
+def _maze_1m(wall_cells, seed):
+    """Maze with EXACTLY 1.0 m corridors (20 cells) and the given wall thickness."""
+    global P, WALL
+    P_old, W_old = P, WALL
+    P, WALL = 20 + wall_cells, wall_cells
+    try:
+        occ = make_maze(5, seed=seed, n_rooms=0)
+        start = ((WALL + 10) * RES, (WALL + 10) * RES)
+    finally:
+        P, WALL = P_old, W_old
+    return occ, start
+
+
+def test_explorer_1m_corridors_thin_and_thick_walls():
+    """Worst case of the competition maze: 1.0 m corridors (X500 prop span 0.754 m -> 0.12 m each
+    side), walls 5 cm and 30 cm.  Must explore everything AND keep the props off the walls."""
+    for wall_cells, seed in ((1, 11), (6, 12), (1, 13)):
+        occ, start = _maze_1m(wall_cells, seed)
+        ex, est, pos, traj, pl = _explore_with_explorer(occ, start)
+        assert pl.status == "DONE", pl.status
+        lab = cv2.connectedComponents((~occ).astype(np.uint8), connectivity=4)[1]
+        comp = lab == lab[int(start[1] / RES), int(start[0] / RES)]
+        frac = ((est == 0) & comp).sum() / comp.sum()
+        worst = _min_wall(traj, occ)
+        print(f"1 m maze, walls {wall_cells * 5} cm: mapped {frac:.1%}, closest wall {worst:.3f} m "
+              f"(prop tips 0.377)")
+        assert frac > 0.95, f"walls {wall_cells * 5} cm: mapped only {frac:.1%}"
+        assert worst > 0.42, f"walls {wall_cells * 5} cm: path {worst:.3f} m from a wall"
+        home = ex.plan_to(ex.grid(est.ravel(), occ.shape[0], occ.shape[0], RES, 0, 0), pos, start)
+        assert home.status == "GOAL"
+
+
+def test_camera_goal_looks_into_room_seen_only_by_lidar():
+    """Corridor (seen by the camera) with a 2x2 m side room behind a 1 m door: the lidar mapped the room
+    from the corridor, the camera did not look in -> a camera goal with a view into the room."""
+    from nidar_nav.costmap import GridMap
+    from nidar_nav.explorer import ExploreParams, Explorer
+    from nidar_nav.planner import dijkstra_all
+    res = 0.05
+    H, W = 120, 160                                   # 6 x 8 m
+    occ = np.zeros((H, W), bool)
+    occ[0, :] = occ[-1, :] = occ[:, 0] = occ[:, -1] = True
+    occ[40, :] = True                                 # corridor y 0..2 m, rooms above
+    occ[40, 60:80] = False                            # 1 m door at x 3..4 m
+    occ[41:, 100] = True                              # room x 0..5 m, y 2..6 m
+    free = ~occ
+    free[41:, 101:] = False                           # never seen at all (unknown)
+    unk = ~occ & ~free
+    gm = GridMap(occ=occ, free=free, unk=unk, res=res, ox=0.0, oy=0.0)
+    seen = np.zeros((H, W), bool)
+    seen[1:40, :] = True                              # camera saw the corridor only
+    ex = Explorer(ExploreParams(geofence=20.0))
+    ex.home = (1.0, 1.0)
+    pl = ex.plan(gm, (1.0, 1.0), 0.0, seen=(seen, 0.0, 0.0, res))
+    assert pl.status == "GOAL"
+    gx, gy = pl.goal
+    lx, ly = pl.look_at if pl.look_at else (None, None)
+    # either the lidar frontier (unknown part) or the camera room goal - make the lidar part known:
+    gm2 = GridMap(occ=occ, free=~occ, unk=np.zeros_like(occ), res=res, ox=0.0, oy=0.0)
+    seen2 = seen.copy()
+    seen2[41:, 101:] = True
+    ex2 = Explorer(ExploreParams(geofence=20.0))
+    ex2.home = (1.0, 1.0)
+    pl2 = ex2.plan(gm2, (1.0, 1.0), 0.0, seen=(seen2, 0.0, 0.0, res))
+    assert pl2.status == "GOAL" and pl2.look_at is not None, pl2
+    lx, ly = pl2.look_at
+    assert 2.0 < ly < 6.0 and lx < 5.0, pl2.look_at                  # looks into the room
+    gx, gy = pl2.goal
+    assert math.dist((gx, gy), (lx, ly)) <= 2.2 + 1.5
+    # everything seen -> DONE
+    ex3 = Explorer(ExploreParams(geofence=20.0))
+    ex3.home = (1.0, 1.0)
+    pl3 = ex3.plan(gm2, (1.0, 1.0), 0.0, seen=(np.ones_like(seen), 0.0, 0.0, res))
+    assert pl3.status == "DONE"

@@ -15,3 +15,5 @@ __pycache__/
 *.engine
 *.pt
 *.onnx
+# survivor detector delivery zip (the .pt goes to the Orin by scp, see README 3 / YOLO)
+*.zip

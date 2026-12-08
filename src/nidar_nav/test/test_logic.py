@@ -231,3 +231,16 @@ def test_lidar_refines_range_on_bearing():
     # lying survivor: nothing in the lidar plane on that bearing
     r, _ = refine_range(np.zeros((0, 2)), (0.15, 0.0), 0.0, 0.1, 2.0)
     assert r is None
+
+
+def test_reactive_horizon_ignores_walls_beyond_the_segment():
+    """Short diagonal hop towards a wall 0.6 m away: no braking with a 0.15 m horizon, full braking without."""
+    from nidar_nav.reactive import ReactiveParams, reactive_filter
+    rp = ReactiveParams(r_swept=0.44, stop_margin=0.25, rep_dist=0.0)
+    pts = np.array([[0.62, y] for y in np.linspace(-1, 1, 41)])      # wall 0.62 m ahead
+    vx, vy, info = reactive_filter((0.3, 0.0), pts, rp, 0.3)
+    assert info["limited"] and vx < 0.01
+    vx, vy, info = reactive_filter((0.3, 0.0), pts, rp, 0.3, horizon=0.15)
+    assert not info["limited"] and abs(vx - 0.3) < 1e-6
+    vx, vy, info = reactive_filter((0.3, 0.0), pts, rp, 0.3, horizon=0.5)   # bubble would touch it: brakes
+    assert info["limited"] and vx < 0.01

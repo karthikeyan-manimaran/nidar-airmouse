@@ -115,7 +115,7 @@ def nearest_traversable(cost: np.ndarray, rc: RC, max_cells: int) -> Optional[RC
     return best
 
 
-def _line_clear(dist: np.ndarray, cost: np.ndarray, a: RC, b: RC, min_dist_cells: float) -> bool:
+def _line_clear(dist: np.ndarray, cost: np.ndarray, a: RC, b: RC, min_dist: float) -> bool:
     n = int(max(abs(b[0] - a[0]), abs(b[1] - a[1])) * 2) + 1
     rs = np.linspace(a[0], b[0], n + 1)
     cs = np.linspace(a[1], b[1], n + 1)
@@ -123,15 +123,16 @@ def _line_clear(dist: np.ndarray, cost: np.ndarray, a: RC, b: RC, min_dist_cells
     ci = np.rint(cs).astype(int)
     if not np.all(np.isfinite(cost[ri, ci])):
         return False
-    return bool(np.all(dist[ri, ci] >= min_dist_cells))
+    return bool(np.all(dist[ri, ci] >= min_dist))
 
 
 def shortcut(path: List[RC], cost: np.ndarray, dist: np.ndarray, res: float,
              min_clear: float) -> List[RC]:
-    """Greedy line-of-sight smoothing that never cuts closer than min_clear to walls."""
+    """Greedy line-of-sight smoothing that never cuts closer than min_clear (m) to walls.
+    `dist` is the costmap distance field in METRES (CostMap.dist); `res` is kept for API compatibility."""
     if len(path) < 3:
         return path
-    md = min_clear / res
+    md = min_clear
     out = [path[0]]
     i = 0
     while i < len(path) - 1:

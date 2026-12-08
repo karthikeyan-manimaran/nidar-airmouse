@@ -25,6 +25,8 @@ the exit, all from one command on a Jetson.
 6. [Competition-day checklist](#6-competition-day-checklist)
 6a. [RC test flights with the estimation (RC RUN)](#6a-rc-test-flights-with-the-estimation-rc-run)
 6b. [First flights – step by step](#6b-first-flights--step-by-step)
+6c. [Flight-test missions (Offboard) and RC obstacle stop](#6c-flight-test-missions-offboard-and-rc-obstacle-stop)
+6d. [Autonomous exploration (no goal) + survivor detection](#6d-autonomous-exploration-no-goal--survivor-detection)
 7. [How it works](#7-how-it-works)
 8. [Configuration reference](#8-configuration-reference)
 9. [Testing without the drone](#9-testing-without-the-drone)
@@ -91,7 +93,14 @@ If `apt` has no `realsense2-camera` for your JetPack, build librealsense (with `
 RealSense ROS 2 wrapper from source into `~/nidar/src`, then run `nidar --build`.
 
 ### YOLO
-Your model only has to publish `nidar_msgs/DetectionArray` on **`/nidar/detections`**, with `header.stamp` = the
+**Team survivor detector** (`models/NIDAR_survivor_FINAL_stageB.pt`, YOLO26s-seg, classes `whole_body`,
+`head`, `torso`, `limb`; not in git, `*.pt` is ignored) - copy it once from the laptop:
+`ssh holybro-nx@<orin-ip> mkdir -p nidar/models; scp ~/nidar/models/NIDAR_survivor_FINAL_stageB.pt holybro-nx@<orin-ip>:~/nidar/models/`, then on the Orin run
+`~/nidar/scripts/setup_survivor_model.sh` once. It checks
+torch/CUDA/ultralytics/TensorRT and builds `models/NIDAR_survivor_FINAL_stageB.engine` (engines only run on
+the machine that built them). A `whole_body` box ≥ 0.5 seen in ≥ 3 frames becomes a survivor.
+
+Any model only has to publish `nidar_msgs/DetectionArray` on **`/nidar/detections`**, with `header.stamp` = the
 stamp of the colour image it ran on and boxes in colour-image pixels. Two ways:
 - **Use the bundled adapter**: `pip install ultralytics` (with NVIDIA's JetPack torch wheel), export your model with
   `yolo export model=best.pt format=engine half=True imgsz=640`, then run `nidar --yolo /path/best.engine`.
@@ -273,6 +282,34 @@ A footprint self-filter (X500 V2 plate, arms, 10" props + flex margin) removes t
 
 **GCS** draws the X500 V2 to scale with both bubbles, the live lidar scan, and the SLAM map (lidar-only
 SLAM when no D455 is connected).
+
+## 6d. Autonomous exploration (no goal) + survivor detection
+
+```bash
+~/nidar/scripts/explore.sh            # wait for READY, arm in POSITION, CH6 -> OFFBOARD
+~/nidar/scripts/explore.sh --fence 6 --time 240     # geofence radius around take-off, exploring time
+```
+Take off from the **2 ft × 2 ft pad**, explore **everything** reachable, come back, **land on the same pad**.
+- **What gets explored.** Lidar frontiers on the live SLAM map, plus **camera coverage**. A side room that
+  the lidar mapped from its door still gets a visit: the drone flies to a viewpoint, turns the D455 into the
+  room and holds 1.5 s for YOLO.
+- **When it's done.** The mission ends when every reachable free place inside the geofence has been mapped
+  *and* seen by the camera, or when time or battery runs out.
+- **Narrow mazes.** Built for corridors down to **1.0 m** (X500 prop span 0.754 m, so 12 cm each side) and walls
+  from **1 cm** to thick:
+  - it plans on the 5 cm SLAM grid, on the corridor centre line;
+  - the hard limit is 0.42 m from the drone centre to the wall;
+  - lidar hits are remembered for 30 s, so thin walls that SLAM erodes stay solid;
+  - the carrot is locked to the path, with slow speeds in narrow places.
+- **Precision landing.** RETURN, then ALIGN over the take-off point with lidar SLAM until the error is
+  < 5 cm, then DESCEND in OFFBOARD holding that point, then AUTO.LAND for the last 20 cm.
+- **Survivors.** With the D455 plugged in, the script also starts the camera, the survivor detector and
+  the localizer, and survivors appear on the GCS map.
+- **Simulation results** (1.0 m corridors, 1–30 cm walls, 0.45 m flow drift, ~3 cm gusts):
+  - 100% explored;
+  - every survivor in view of the camera;
+  - minimum prop-to-wall clearance 5–7 cm;
+  - landed 1–4 cm from the take-off point.
 
 ## 7. How it works
 

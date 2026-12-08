@@ -26,9 +26,12 @@ class ReactiveParams:
     n_sectors: int = 36
 
 
-def reactive_filter(v_des, pts: np.ndarray, p: ReactiveParams, vmax: float):
+def reactive_filter(v_des, pts: np.ndarray, p: ReactiveParams, vmax: float, horizon: float = None):
     """v_des: (vx, vy) body frame (x fwd, y left).  pts: (N,2) obstacle points,
-    body frame, metres.  Returns (vx, vy, info)."""
+    body frame, metres.  horizon: only brake for obstacles the bubble would actually touch within
+    this distance along v_des (drone -> end of the path segment being flown; the path turns there
+    and the next segment is checked then).  None = unlimited (look along v_des forever).
+    Returns (vx, vy, info)."""
     vx, vy = float(v_des[0]), float(v_des[1])
     info = {"min_clear": float("inf"), "fwd_free": float("inf"), "limited": False}
     if pts is None or len(pts) == 0:
@@ -47,6 +50,9 @@ def reactive_filter(v_des, pts: np.ndarray, p: ReactiveParams, vmax: float):
         m = (along > 0) & (lat < p.r_swept)
         if m.any():
             contact = along[m] - np.sqrt(np.maximum(p.r_swept ** 2 - lat[m] ** 2, 0.0))
+            if horizon is not None:
+                contact = contact[contact < horizon]     # bubble would touch it on this segment
+        if m.any() and contact.size:
             fc = float(contact.min())
             info["fwd_free"] = fc
             allowed = float(np.clip(p.k_brake * (fc - p.stop_margin), 0.0, speed))
