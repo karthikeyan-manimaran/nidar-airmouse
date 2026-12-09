@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- NIDAR AirMouse in Gazebo: PX4's x500 (same 10" props, prop tips 0.377 m from the centre)
+     + downward optical flow + rangefinder (as x500_flow; PX4 airframe 4021 = flow only, no GPS)
+     + 360 deg 2D lidar above the props (RPLidar S3: 10 Hz; frame "laser", 0 deg = the nose)
+     + survivor camera at the nose tilted 30 deg down (IMX219: 73 deg horizontal FOV)
+     + a chase camera 2.6 m above / behind the drone (video only - the stack never uses it). -->
+<sdf version="1.9">
+  <model name="nidar_x500">
+    <self_collide>false</self_collide>
+    <include merge="true">
+      <uri>model://x500_flow</uri>
+    </include>
+
+    <!-- 360 deg lidar on a mast above the props -->
+    <link name="laser_link">
+      <pose relative_to="base_link">0 0 0.20 0 0 0</pose>
+      <inertial><mass>0.10</mass><inertia><ixx>1e-4</ixx><iyy>1e-4</iyy><izz>1e-4</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <visual name="laser_visual">
+        <geometry><cylinder><radius>0.038</radius><length>0.05</length></cylinder></geometry>
+        <material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.15 0.15 0.15 1</diffuse></material>
+      </visual>
+      <sensor name="lidar_360" type="gpu_lidar">
+        <gz_frame_id>laser</gz_frame_id>
+        <topic>/nidar/scan</topic>
+        <update_rate>10</update_rate>
+        <always_on>1</always_on>
+        <visualize>false</visualize>
+        <ray>
+          <scan><horizontal><samples>1440</samples><resolution>1</resolution>
+            <min_angle>-3.14159</min_angle><max_angle>3.13723</max_angle></horizontal></scan>
+          <range><min>0.15</min><max>25.0</max><resolution>0.01</resolution></range>
+          <noise><type>gaussian</type><mean>0.0</mean><stddev>0.01</stddev></noise>
+        </ray>
+      </sensor>
+    </link>
+    <joint name="laser_joint" type="fixed"><parent>base_link</parent><child>laser_link</child></joint>
+
+    <!-- survivor camera: nose, 30 deg down -->
+    <link name="survivor_cam_link">
+      <pose relative_to="base_link">0.13 0 0.02 0 0.5236 0</pose>
+      <inertial><mass>0.02</mass><inertia><ixx>1e-5</ixx><iyy>1e-5</iyy><izz>1e-5</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <visual name="cam_visual">
+        <geometry><box><size>0.02 0.08 0.025</size></box></geometry>
+        <material><ambient>0.05 0.3 0.05 1</ambient><diffuse>0.05 0.4 0.05 1</diffuse></material>
+      </visual>
+      <sensor name="survivor_camera" type="camera">
+        <gz_frame_id>camera_color_optical_frame</gz_frame_id>
+        <topic>/nidar/camera/image</topic>
+        <update_rate>10</update_rate>
+        <always_on>1</always_on>
+        <camera>
+          <camera_info_topic>/nidar/camera/camera_info</camera_info_topic>
+          <horizontal_fov>1.274</horizontal_fov>
+          <image><width>1280</width><height>720</height><format>R8G8B8</format></image>
+          <clip><near>0.05</near><far>40</far></clip>
+          <noise><type>gaussian</type><mean>0.0</mean><stddev>0.004</stddev></noise>
+        </camera>
+      </sensor>
+    </link>
+    <joint name="survivor_cam_joint" type="fixed"><parent>base_link</parent><child>survivor_cam_link</child></joint>
+
+    <!-- chase camera for the video (no collision, negligible mass) -->
+    <link name="chase_cam_link">
+      <pose relative_to="base_link">-1.1 0 2.6 0 1.05 0</pose>
+      <inertial><mass>0.001</mass><inertia><ixx>1e-7</ixx><iyy>1e-7</iyy><izz>1e-7</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>
+      <sensor name="chase_camera" type="camera">
+        <topic>/nidar/chase/image</topic>
+        <update_rate>5</update_rate>
+        <always_on>1</always_on>
+        <camera>
+          <horizontal_fov>1.6</horizontal_fov>
+          <image><width>960</width><height>720</height><format>R8G8B8</format></image>
+          <clip><near>0.1</near><far>60</far></clip>
+        </camera>
+      </sensor>
+    </link>
+    <joint name="chase_cam_joint" type="fixed"><parent>base_link</parent><child>chase_cam_link</child></joint>
+    <!-- ground truth for the video / error statistics only: model pose at 20 Hz on
+         /model/nidar_x500_0/pose (Pose_V with frame names -> tf2_msgs/TFMessage through the bridge) -->
+    <plugin filename="gz-sim-pose-publisher-system" name="gz::sim::systems::PosePublisher">
+      <publish_link_pose>false</publish_link_pose>
+      <publish_model_pose>true</publish_model_pose>
+      <use_pose_vector_msg>true</use_pose_vector_msg>
+      <update_frequency>20</update_frequency>
+    </plugin>
+  </model>
+</sdf>

@@ -36,17 +36,20 @@ slam_toolbox:
     link_match_minimum_response_fine: 0.1
     link_scan_maximum_distance: 1.5
     do_loop_closing: true
-    loop_search_maximum_distance: 3.0
-    loop_match_minimum_chain_size: 10
-    loop_match_maximum_variance_coarse: 3.0
-    loop_match_minimum_response_coarse: 0.35
-    loop_match_minimum_response_fine: 0.45
+    # Loop closures may only correct SMALL drift (<= ~1 m).  Rooms / doors repeat every 2 m along a
+    # corridor: with a 3 m / 8 m search slam_toolbox closed loops onto the look-alike section 2 m away and
+    # the map jumped 2.0-2.5 m (Gazebo 15 m arena, run 9) - the corrupted map closed the doorways.
+    loop_search_maximum_distance: 1.0
+    loop_match_minimum_chain_size: 15
+    loop_match_maximum_variance_coarse: 2.0
+    loop_match_minimum_response_coarse: 0.45
+    loop_match_minimum_response_fine: 0.6
 
     # odometry from optical flow drifts, so search a bit wider than the default
     correlation_search_space_dimension: 0.6
     correlation_search_space_resolution: 0.01
     correlation_search_space_smear_deviation: 0.1
-    loop_search_space_dimension: 8.0
+    loop_search_space_dimension: 2.0      # +-1 m: less than half the 2 m repeat of rooms / doors
     loop_search_space_resolution: 0.05
     loop_search_space_smear_deviation: 0.03
 

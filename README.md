@@ -11,7 +11,7 @@ the exit, all from one command on a Jetson.
 | Flight controller | Pixhawk 6X Pro running **PX4 1.14**, linked to the Orin by **serial: TELEM2 ↔ `/dev/ttyTHS0` @ 921600** (internal on the Holybro baseboard; JetPack 5 name - Holybro's JetPack 6 docs say `ttyTHS1`). PX4 TELEM2 MAVLink must run with **flow control off** (`MAV_1_CONFIG=0` + `extras.txt`, see [docs/px4_params.txt](docs/px4_params.txt)). Fallback: Ethernet `udp://:14540@192.168.0.3:14540` |
 | Optical flow + rangefinder | On the Pixhawk **CAN** port (fused by PX4) |
 | Lidar | RPLidar S3 on Orin USB |
-| Camera | Intel RealSense D455 on Orin USB 3 |
+| Camera | **Waveshare IMX219-83 stereo** (2× IMX219 8 MP, 60 mm baseline, FOV 73° H / 50° V, no on-board depth) on the Orin's two CSI ports, **tilted 30° down**. Intel RealSense D455 on USB 3 still supported (`--camera d455`) |
 | Survivor detection | Your own YOLO model (not part of this repo – see [YOLO](#yolo)) |
 
 ---
@@ -98,7 +98,10 @@ RealSense ROS 2 wrapper from source into `~/nidar/src`, then run `nidar --build`
 `ssh holybro-nx@<orin-ip> mkdir -p nidar/models; scp ~/nidar/models/NIDAR_survivor_FINAL_stageB.pt holybro-nx@<orin-ip>:~/nidar/models/`, then on the Orin run
 `~/nidar/scripts/setup_survivor_model.sh` once. It checks
 torch/CUDA/ultralytics/TensorRT and builds `models/NIDAR_survivor_FINAL_stageB.engine` (engines only run on
-the machine that built them). A `whole_body` box ≥ 0.5 seen in ≥ 3 frames becomes a survivor.
+the machine that built them). **Every class counts** (at 1 m height a mannequin is often only a head, legs or a
+torso in view): the boxes of a frame are grouped into persons, and a person seen in ≥ 3 frames at the same place
+becomes a survivor - see [Survivors](#survivors).  Check the model on **your** mannequins with
+`scripts/eval_survivor_model.py <photos-or-video> --neg <empty-room-photos>`. Manikin test results: [docs/yolo_manikin_test_report.md](docs/yolo_manikin_test_report.md).
 
 Any model only has to publish `nidar_msgs/DetectionArray` on **`/nidar/detections`**, with `header.stamp` = the
 stamp of the colour image it ran on and boxes in colour-image pixels. Two ways:
@@ -106,7 +109,8 @@ stamp of the colour image it ran on and boxes in colour-image pixels. Two ways:
   `yolo export model=best.pt format=engine half=True imgsz=640`, then run `nidar --yolo /path/best.engine`.
 - **Your own node**: depend on `nidar_msgs` and publish the message above; run it alongside `nidar`.
 
-Set which class names count as survivors in `config/nidar.yaml` → `nidar_survivors.target_labels`.
+Set which class names count as survivors in `config/nidar.yaml` → `nidar_survivors.target_labels` (+ the
+`min_score_<class>` minimums).
 
 ## 4. PX4 setup
 
@@ -290,21 +294,44 @@ SLAM when no D455 is connected).
 ~/nidar/scripts/explore.sh --fence 6 --time 240     # geofence radius around take-off, exploring time
 ```
 Take off from the **2 ft × 2 ft pad**, explore **everything** reachable, come back, **land on the same pad**.
-- **What gets explored.** Lidar frontiers on the live SLAM map, plus **camera coverage**. A side room that
-  the lidar mapped from its door still gets a visit: the drone flies to a viewpoint, turns the D455 into the
-  room and holds 1.5 s for YOLO.
+- **What gets explored.** Lidar frontiers on the live SLAM map, plus **camera coverage**.
+  - **Gaze while flying.** The camera turns, 5 times a second, to the direction with the most floor it has
+    not seen yet. So passing a door it looks into the room without stopping. The 360° lidar keeps guarding
+    every direction, so the nose does not have to point where the drone flies.
+  - **Camera goals.** Whatever is still unseen gets a visit: the drone flies to a viewpoint, turns the camera
+    to it and holds 0.8 s for YOLO. This is skipped if the gaze has already seen it on the way.
+  - Image edges (outer 6°) do not count as seen. Unseen patches down to 0.1 m² are visited; a sitting
+    person needs ~0.25 m².
+- **Speed.** 0.5 m/s in the open, about 0.35 m/s in 1 m corridors, 0.15 m/s round corners, turning at
+  0.8 rad/s. It replans every 0.5 s and does not stop at intermediate goals.
+- **Lidar contacts (the camera sees ~70°, the lidar 360°).** A free-standing, person-sized group of lidar
+  returns (12–75 cm wide, background behind it, not connected to a wall) seen in 4+ scans becomes a
+  **contact** - also when it is behind or beside the drone.  The drone turns the camera to it (or flies to a
+  viewpoint 1.2–2.2 m away) before anything else; YOLO decides.  The lidar cannot tell a person from a
+  chair - it only says where to look.  It only sees a person whose body reaches the lidar plane (~1.1 m at
+  `--alt 1.0`): standing / kneeling / sitting upright; with `--alt 0.8` the plane crosses a sitting
+  adult's head and shoulders.  People lying flat are found by the camera coverage only.
 - **When it's done.** The mission ends when every reachable free place inside the geofence has been mapped
   *and* seen by the camera, or when time or battery runs out.
+- **Flight-time limit.** `timeout` (s) is the whole flight, from take-off to landed. Exploring stops in time
+  to get home: it returns once elapsed time + |dx|+|dy| to the pad ÷ `return_speed` (0.3 m/s) +
+  `land_time` (40 s) reaches `timeout`. For a 15-minute limit pass `-p timeout:=900.0`.
 - **Narrow mazes.** Built for corridors down to **1.0 m** (X500 prop span 0.754 m, so 12 cm each side) and walls
   from **1 cm** to thick:
   - it plans on the 5 cm SLAM grid, on the corridor centre line;
   - the hard limit is 0.42 m from the drone centre to the wall;
-  - lidar hits are remembered for 30 s, so thin walls that SLAM erodes stay solid;
+  - lidar hits are remembered for 30 s, so thin walls that SLAM erodes stay solid. Each beam is placed
+    with the pose at its own time (pose history + `time_increment`), so a turning drone does not smear
+    walls into the corridor. Hits next to a wall SLAM already has are dropped as duplicates of that wall;
+  - a chosen goal is kept for 3 s while it is still valid, so the drone doesn't dither between two goals;
   - the carrot is locked to the path, with slow speeds in narrow places.
 - **Precision landing.** RETURN, then ALIGN over the take-off point with lidar SLAM until the error is
   < 5 cm, then DESCEND in OFFBOARD holding that point, then AUTO.LAND for the last 20 cm.
-- **Survivors.** With the D455 plugged in, the script also starts the camera, the survivor detector and
-  the localizer, and survivors appear on the GCS map.
+- **Survivors on the map.** With a camera connected (IMX219-83 on CSI found automatically, or a D455 on
+  USB) the script also starts the camera, the survivor detector and the localizer.  Survivors (red, `#1 C4`)
+  and lidar contacts (diamonds: orange = to check, grey = checked, no person) appear live on the GCS map.
+  At landing the node writes **`~/explore_<time>_map.png`** (map, track, pad, survivors, contacts) and
+  **`~/explore_<time>_survivors.csv`** (id, map x/y, offset from the take-off point, grid cell).
 - **Simulation results** (1.0 m corridors, 1–30 cm walls, 0.45 m flow drift, ~3 cm gusts):
   - 100% explored;
   - every survivor in view of the camera;
@@ -342,6 +369,42 @@ Measured in the fake-world harness with a **0.5°/s biased gyro** and VO with 1 
 heading drift of the fused odometry **24.9° without the compass → 2.2° with it**. In the unit test with a 1°/s
 gyro bias and even a broken VO (1°/s yaw drift), the compass keeps yaw within **0.3°**.
 
+### Flow-drift removal in the explore mission (lidar + camera sensor fusion)
+PX4 flies on the optical flow + gyro (HereFlow). That estimate drifts: the flow speed is scaled wrong
+by height and floor texture, it has a slowly changing bias, and the heading wanders without a usable
+compass indoors. Over a 15-minute flight that is metres. The explore node measures the drift and removes
+it from every setpoint and plan:
+```
+ RPLidar ─► every scan, beam by beam at its own time ─► matched to the SLAM map (10 Hz) ─► map pose + covariance ─┐
+ IMX219 stereo ─► visual odometry (corners, stereo depth, PnP; 15 Hz) ─► true body velocity ─────────────────────┤ drift filter
+ PX4 flow + gyro ─► /mavros/local_position/pose (the drifting "odom" pose) ────────────────────────────────────┤ (Kalman, 5 states:
+ slam_toolbox ─► map→odom (sparse: after every 0.5 m) ─► start value + weak measurement ────────────────────────┘  offset x/y, heading,
+                                                                                                                    drift velocity x/y)
+        correction T (map ← odom) ─► every setpoint to PX4, the plans, the obstacle memory, the coverage map
+```
+| Source | What it fixes |
+|---|---|
+| **Lidar scan → map matching** (`scan_match.py`) | Absolute position and heading, 10×/s, also while hovering or turning (slam_toolbox only corrects after 0.5 m of travel). Its covariance comes from the matching geometry. In a long blank corridor the along-corridor direction is uncertain, so the filter leans on the camera there. |
+| **Stereo visual odometry** (`stereo_vo.py`, in `stereo_camera` → `/nidar/vo/velocity`) | True velocity, independent of the flow sensor. Minus the flow velocity, it measures how fast the flow drifts, which carries the estimate through featureless stretches. The two IMX219s aren't hardware-synced, so VO uncertainty grows with the turn rate. |
+| **slam_toolbox map→odom** | Start value, and a fallback if neither lidar matching nor VO is fresh |
+| Gates | Each measurement passes a chi-square test. If the lidar keeps disagreeing with the estimate but agrees with itself for 1.5 s, the filter re-initialises on the lidar. |
+
+Status: `/nidar/fusion/status` (JSON) and every 10 s in the log (`drift fusion: lidar fixes …`). The drone's map
+pose is on `/nidar/pose_map`. Switch it off with `-p fusion:=false` (then slam_toolbox's map→odom only).
+
+Simulation, 15 × 15 m arena: realistic flow (4 % scale error, bias, ±5° heading wander) and slam_toolbox-like
+sparse corrections.
+- **With the fusion, full mission (12.8 min):** the PX4 flow estimate ended up 11.9 m and 5° off; the fused
+  drone position was 3.1 cm off on average (95 %: 5.4 cm, max 11 cm, along a long doorless corridor).
+  All 42 rooms looked into, 6/6 survivors, landed 1 cm from the pad.
+- **Without it (3-minute test, flow 3.4 m off):** see the next line.
+- **slam_toolbox map→odom only:** position error up to 22 cm. Walls from the lidar landed in the wrong place, closed the
+  1 m corridors, and the drone wrongly declared the arena finished.
+
+The correction is applied on the companion. It is not sent to PX4 as external vision: that would close a
+loop through SLAM's own odometry and needs EKF2 reset handling. PX4 still holds position on the flow;
+every 50 ms it gets setpoints already corrected for the drift.
+
 ### Position hold – also during spins
 Every setpoint sent to PX4 (20 Hz, Offboard) is a **position target + velocity feed-forward + yaw target**
 (PX4 supports position with velocity feed-forward in Offboard). The position target – the "carrot" – moves with
@@ -371,11 +434,69 @@ flow-velocity fusion and rangefinder outlier filter are ported in `fusion.py`.
   and pushes away from close walls.
 - **Depth "tunnel" check**: D455 depth catches obstacles above/below the lidar plane.
 
+### IMX219-83 stereo camera (one-time setup on the Orin)
+1. **Mount**: lenses forward, on the drone centre line, **tilted 30° down**. Flying at 1 m, the floor is
+   in view from 2.6 m with a level camera, from 1.2 m at 20° and from 0.84 m at 30°. At 30° most of a 2 × 2 m
+   room is seen from its door, without flying in.
+   Measure the tilt and pass it: `explore.sh --cam-pitch 30`.  Offsets: `cam_x/cam_y/cam_z` in `sensors.launch.py`.
+2. **CSI**: two 15-pin FPC cables to the two CSI ports, metal contacts towards the board.  Enable the dual
+   IMX219 overlay: `sudo /opt/nvidia/jetson-io/jetson-io.py` → *Configure for compatible hardware* → the
+   dual IMX219 entry → reboot.  Check: `ls /dev/video*` shows `video0` and `video1`;
+   `gst-launch-1.0 nvarguscamerasrc sensor-id=0 num-buffers=30 ! fakesink` (and `sensor-id=1`).
+3. **Too red?** Waveshare's ISP override: download `Camera_overrides.tar.gz` from their wiki, then
+   `sudo cp camera_overrides.isp /var/nvidia/nvcam/settings/ && sudo chmod 664 /var/nvidia/nvcam/settings/camera_overrides.isp && sudo chown root:root /var/nvidia/nvcam/settings/camera_overrides.isp`.
+4. **Calibrate** (needed for stereo depth; without it YOLO still runs and survivor ranges come from the
+   floor plane + lidar): print a 10×7-square chessboard (9×6 inner corners), measure the square size, then
+   `python3 ~/nidar/scripts/calibrate_stereo.py capture --square 0.025` (move the board around, 30 pairs) and
+   `python3 ~/nidar/scripts/calibrate_stereo.py calibrate --square 0.025` → `~/nidar/config/imx219_stereo.yaml`.
+   Good: baseline 58–62 mm, RMS < 0.5 px.  "LEFT and RIGHT are swapped" → `--left 1 --right 0` and the
+   node's `left_id:=1 right_id:=0`.
+- **OpenCV must have GStreamer** (JetPack's does; pip's `opencv-python`, which `pip install ultralytics`
+  pulls in, does not): `python3 -c "import cv2; print(cv2.getBuildInformation())" | grep GStreamer` must say
+  YES - otherwise `pip3 uninstall opencv-python opencv-python-headless`.
+- The board has **no depth processor and no hardware sync**: `stereo_camera` (Orin) rectifies both images,
+  publishes the left one as `/camera/color/image_raw` (+ `camera_info`) and SGBM depth (half resolution,
+  10 Hz, only while the localizer listens) as `/camera/aligned_depth_to_color/image_raw` - the same topics
+  as the RealSense, so YOLO and the localizer are unchanged.  Pairs grabbed more than 15 ms apart (drone
+  turning) give no depth frame.  The on-board ICM20948 IMU is not used (PX4's attitude is better).
+
 ### Survivors
-YOLO box → D455 depth (median of the box centre) → range **cross-checked with the lidar on the same bearing**
-(lidar range used when it agrees; it is more precise) → map position → confirmed after 3 separate frames
-within 0.6 m → marker + grid box (e.g. `D4`) on the map, max 6. The drone spins in place where much floor has not
-been seen by the camera yet, and revisits unseen areas before returning, so no room corner is skipped.
+Competition survivors are **mannequins**, and from 1 m height the camera (30° down, 73° × 50°) often sees only
+**part** of one: a head over a cubicle wall, the legs on the floor at the bottom of the image, a torso cut by
+the image edge.  Every class of the team detector is evidence (`survivor_tracker.py`):
+
+1. **Group the parts of one frame into persons.**
+   - A head/torso/limb box that lies ≥ 60 % inside a `whole_body` box belongs to that body.
+   - Loose parts whose boxes touch belong together, e.g. head + torso.
+   - Per-class minimum score: `whole_body` / `head` / `torso` 0.45, `limb` 0.50.
+   - Evidence = 1 − ∏(1 − best score per class). For example, head 0.5 + torso 0.5 → 0.75.
+   - **Only limbs** in view → evidence × 0.8. Chair, table and coat-rack legs look like limbs (an office-chair base scored `limb` 0.59).
+   - A person counts in this frame when the evidence is ≥ 0.5.
+2. **Range**, best cue first:
+   - stereo / D455 **depth** (median of the box centre);
+   - else the **floor plane** under a `whole_body` / `limb` / `torso` box. Its bottom edge is where a sitting or lying survivor touches the floor; camera height and tilt come from TF.
+   - else, with **only a head** in view, the **head width** (~0.17 m) gives the range.
+3. **Size check.** Boxes with an impossible metric size are dropped. Example: a 40 px "whole_body" 0.67 in an empty-office photo comes out < 0.25 m tall at any range in reach.
+4. **Lidar cross-check.** The range is checked against the lidar on the same bearing; the lidar range is used when it agrees.
+5. **Map position and confirmation.** A survivor is confirmed after **3 separate frames within 0.6 m and summed evidence ≥ 1.6**. It gets a marker and grid box (e.g. `D4`) on the map, max 6. The log line names the parts seen (`seen as head+limb+torso`).
+6. **Glimpse → look.** Unconfirmed candidates go out on `/nidar/survivor_candidates`. The explore mission then turns the camera to the candidate and slows to 0.2 m/s, for at most 3 s. A head seen in one frame while flying past therefore stays in view until it is confirmed. This matters most for lying mannequins, which the lidar cannot see.
+
+The drone also spins in place where much floor has not been seen by the camera yet, and revisits unseen areas before returning, so no room corner is skipped.
+
+**Offline check** (team model, laptop CPU, 2026-12-08):
+- 19 mannequin photos (shop, CPR, crash-test), each also cut into head / torso / leg / half crops (114 views);
+- 32 scenes without people (office chairs, coat racks, clothes rails, boxes, classrooms, cubicles).
+
+| rule (single frame) | full mannequin | all 114 views | false alarms (32 scenes) |
+|---|---|---|---|
+| old: `whole_body` ≥ 0.5 only | 9/19 | 54/114 | 1 (tiny far box) |
+| **parts grouped (now)** | **13/19** | **74/114** | 1 (same tiny box, removed in flight by the size check) |
+
+These are single frames. In flight the detector runs at ~10 frames/s on many viewpoints, so 3 counted frames come quickly once a mannequin is in view.
+
+Arena sim with this logic (simulated detector: each frame sees a survivor in view with 50 % chance, 3 detections needed): 6/6 survivors, all six first seen as candidates and looked at, 42/42 rooms, 13.2 min flight, landed 1 cm from the pad.
+
+Misses were a crash-test dummy, CPR torsos in a carry case and a mannequin a few pixels tall in a street scene. Photos of **the real competition mannequins** are the best test. Use `scripts/eval_survivor_model.py`; if a kind of mannequin is missed, fine-tune the model with drone-height photos of it.
 
 ### Safety / failsafes
 Return to exit when the estimated way home would exceed the 30-minute limit (plus margin); battery return at 25 %
@@ -391,6 +512,7 @@ scripts/setup_jetson.sh     one-time setup
 scripts/99-nidar.rules      udev rules (ttyTHS1 permission, /dev/rplidar)
 docs/SETUP.md               hardware mounting, bench test, flight-test ladder
 docs/px4_params.txt         PX4 parameters
+docs/yolo_manikin_test_report.md / .pdf   survivor detector (YOLO) test on manikin photos
 src/nidar_msgs/             messages (DetectionArray, Survivor(Array), MissionStatus)
 src/nidar_nav/
   config/nidar.yaml         all tunables
@@ -416,6 +538,7 @@ tools/fake_world.py         headless test harness (fake sensors + PX4)
 |---|---|
 | `/nidar/detections` | **input**: your YOLO detections |
 | `/nidar/survivors` | confirmed survivors (map position + grid box) |
+| `/nidar/survivor_candidates` | survivors seen in 1–2 frames, not yet confirmed (explore turns the camera to them) |
 | `/nidar/mission_status` | state, timer, battery, progress |
 | `/nidar/fusion/status` | fusion health (JSON) |
 | `/nidar/cmd/start`, `/nidar/cmd/rc_run`, `/nidar/cmd/abort`, `/nidar/cmd/rc`, `/nidar/cmd/estop` | operator commands (`std_msgs/Empty`) |
@@ -435,7 +558,9 @@ Most important:
 | `nidar_navigator.v_max` | 0.55 m/s | cruise speed |
 | `r_hard` / `nidar_navigator.r_swept` / `path_min_clear` / `spin_min_clear` | 0.34 / 0.39 / 0.40 / 0.43 m | X500 V2 + 10" props: centre-to-wall limit / prop circle / corner clearance / room needed to spin. **Prop guards add to the reach – raise all four by the guard thickness** |
 | `nidar_mission.camera_range` | 3.5 m | how far your YOLO reliably detects |
-| `nidar_survivors.target_labels` | `[""]` (all) | YOLO class names that are survivors |
+| `nidar_survivors.target_labels` | `whole_body, head, torso, limb` | YOLO classes that are survivor evidence |
+| `nidar_survivors.min_score_<class>` | 0.45 / 0.45 / 0.45 / 0.50 | minimum box score per class |
+| `nidar_survivors.min_score` / `min_evidence` / `min_hits` | 0.5 / 1.6 / 3 | per-frame person evidence / summed / frames |
 | `nidar_fusion.range_topic` | `/mavros/distance_sensor/rangefinder_pub` | check with `ros2 topic list \| grep distance` |
 | `nidar_fusion.compass_enable` | true | lidar compass (absolute yaw) |
 | `nidar_flight.control_mode` | carrot | carrot setpoints (`velocity` = old behaviour) |
@@ -449,7 +574,14 @@ Sensor mounting offsets (lidar/camera position and lidar yaw) are launch argumen
 
 On the laptop (Ubuntu 22.04 + ROS 2 Humble works too):
 ```bash
-cd ~/nidar/src/nidar_nav && python3 -m pytest test -q          # 37 tests, no ROS needed
+cd ~/nidar/src/nidar_nav && python3 -m pytest test -q          # 80 tests, no ROS needed
+```
+**3D simulation in Gazebo** (PX4 SITL as the Pixhawk, the X500 with flow + rangefinder + 360° lidar + camera
+30° down, the competition-style arena with mannequins, the whole stack unchanged): see
+[docs/GAZEBO_SIM.md](docs/GAZEBO_SIM.md) for setup.
+```bash
+sim/gazebo/run_gazebo_sim.sh                  # 15 x 15 m arena, Gazebo window, video + results at the end
+sim/gazebo/run_gazebo_sim.sh --size 9 --seed 5 --keep    # smaller arena, Gazebo stays open afterwards
 ```
 Full-mission dry run with fake sensors (real nodes, simulated lidar/VO/flow/PX4):
 ```bash

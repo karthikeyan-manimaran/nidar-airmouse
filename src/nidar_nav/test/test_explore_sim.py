@@ -366,3 +366,59 @@ def test_camera_goal_looks_into_room_seen_only_by_lidar():
     ex3.home = (1.0, 1.0)
     pl3 = ex3.plan(gm2, (1.0, 1.0), 0.0, seen=(np.ones_like(seen), 0.0, 0.0, res))
     assert pl3.status == "DONE"
+
+
+def test_lidar_contact_gets_a_viewpoint_with_line_of_sight_first():
+    """Everything mapped and seen; a lidar contact (person-sized object) sits in the room behind the
+    door -> the next goal is a viewpoint 1.0 .. 2.2 m from it with a clear view, and look_at = contact."""
+    from nidar_nav.costmap import GridMap
+    from nidar_nav.explorer import ExploreParams, Explorer
+    res = 0.05
+    H, W = 120, 160
+    occ = np.zeros((H, W), bool)
+    occ[0, :] = occ[-1, :] = occ[:, 0] = occ[:, -1] = True
+    occ[40, :] = True
+    occ[40, 60:80] = False                            # 1 m door at x 3..4 m
+    cx, cy = 1.5, 4.0                                 # contact in the room, NOT visible from the corridor start
+    occ[78:82, 28:32] = True                          # the object itself (lidar)
+    gm = GridMap(occ=occ, free=~occ, unk=np.zeros_like(occ), res=res, ox=0.0, oy=0.0)
+    seen = np.ones((H, W), bool)
+    ex = Explorer(ExploreParams(geofence=20.0))
+    ex.home = (6.0, 1.0)
+    pl = ex.plan(gm, (6.0, 1.0), 0.0, seen=(seen, 0.0, 0.0, res), contacts=[(cx, cy)])
+    assert pl.status == "GOAL" and pl.contact == (cx, cy) and pl.look_at == (cx, cy), pl
+    gx, gy = pl.goal
+    assert 1.0 - 0.05 <= math.dist((gx, gy), (cx, cy)) <= 2.2 + 0.05
+    # line of sight from the viewpoint to the near side of the contact
+    n = 200
+    for t in np.linspace(0, 1, n)[:-int(0.3 / math.dist((gx, gy), (cx, cy)) * n) - 1]:
+        x, y = gx + (cx - gx) * t, gy + (cy - gy) * t
+        assert not occ[int(y / res), int(x / res)]
+    # that viewpoint given up (blocked) -> another viewpoint for the same contact, never the given-up one
+    #   (Gazebo run 6: the same blacklisted viewpoint came back every plan and the drone hovered 4 min)
+    ex.give_up(pl.goal)
+    pl2 = ex.plan(gm, (6.0, 1.0), 0.0, seen=(seen, 0.0, 0.0, res), contacts=[(cx, cy)])
+    assert pl2.status == "GOAL" and pl2.contact == (cx, cy), pl2
+    assert math.dist(pl2.goal, pl.goal) >= ex.p.blacklist_radius
+    # no contact -> DONE (everything mapped and seen)
+    ex2 = Explorer(ExploreParams(geofence=20.0))
+    ex2.home = (6.0, 1.0)
+    assert ex2.plan(gm, (6.0, 1.0), 0.0, seen=(seen, 0.0, 0.0, res)).status == "DONE"
+
+
+def test_lidar_hits_one_cell_inside_a_mapped_wall_do_not_close_a_1m_corridor():
+    """A wall on a cell boundary or a little pose jitter puts lidar hits one cell nearer than the
+    SLAM wall. Marking them turns 0.9 m into 0.8 m, too little for the 0.42 m keep-out. They are the same
+    wall, so they are dropped. A real obstacle in the middle of the corridor must still be kept."""
+    from nidar_nav.explorer import Explorer, ExploreParams
+    H, W = 18, 80                                         # 1 m corridor whose 1 cm walls SLAM put in
+    occ = np.zeros((H + 2, W), bool)                      # rows 0 and 19 -> 18 free cells (0.9 m)
+    occ[0, :] = occ[-1, :] = True
+    ex = Explorer(ExploreParams())
+    gm = ex.grid(np.where(occ, 100, 0).astype(np.int8).ravel(), W, H + 2, RES, 0.0, 0.0)
+    xs = np.linspace(0.1, 3.9, 200)
+    jitter = np.r_[np.c_[xs, np.full_like(xs, 0.06)], np.c_[xs, np.full_like(xs, 0.94)]]  # 1 cm inside
+    robot, goal = (0.3, 0.5), (3.7, 0.5)
+    assert ex.plan_to(gm, robot, goal, jitter).status == "GOAL"
+    box = np.c_[np.full(20, 2.0), np.linspace(0.3, 0.8, 20)]                               # 0.5 m in the middle
+    assert ex.plan_to(gm, robot, goal, np.r_[jitter, box]).status != "GOAL"

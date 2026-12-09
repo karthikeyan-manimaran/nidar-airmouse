@@ -36,6 +36,7 @@ setup(
             "square_test = nidar_nav.square_test_node:main",
             "explore = nidar_nav.explore_node:main",
             "obstacle_bridge = nidar_nav.obstacle_bridge_node:main",
+            "stereo_camera = nidar_nav.stereo_camera_node:main",
         ],
     },
 )

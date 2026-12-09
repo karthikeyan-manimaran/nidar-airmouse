@@ -244,3 +244,76 @@ def test_reactive_horizon_ignores_walls_beyond_the_segment():
     assert not info["limited"] and abs(vx - 0.3) < 1e-6
     vx, vy, info = reactive_filter((0.3, 0.0), pts, rp, 0.3, horizon=0.5)   # bubble would touch it: brakes
     assert info["limited"] and vx < 0.01
+
+
+def test_floor_point_ranges_a_survivor_without_depth():
+    import math
+    import numpy as np
+    from nidar_nav.lidar_refine import floor_point
+    # camera 1.2 m above the floor (floor_z = 0), looking along +x, tilted 20 deg down
+    pitch = math.radians(20)
+    R_link = np.array([[math.cos(pitch), 0, math.sin(pitch)], [0, 1, 0], [-math.sin(pitch), 0, math.cos(pitch)]])
+    R_opt = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])          # optical (z fwd, x right, y down) -> link
+    T = np.eye(4)
+    T[:3, :3] = R_link @ R_opt
+    T[:3, 3] = (0.0, 0.0, 1.2)
+    fx = fy = 450.0
+    cx, cy = 320.0, 240.0
+    for X in (1.5, 2.0, 3.0):                                      # floor point straight ahead at X m
+        ang = math.atan2(1.2, X) - pitch                           # below the optical axis
+        v = cy + fy * math.tan(ang)
+        x, y, rng = floor_point(T, cx, v, fx, fy, cx, cy, 0.0)
+        assert abs(x - X) < 0.01 and abs(y) < 0.01 and abs(rng - X) < 0.01
+    # pixel above the horizon: no floor
+    assert floor_point(T, cx, cy - fy * math.tan(pitch + 0.05), fx, fy, cx, cy, 0.0) is None
+
+
+def test_one_mannequin_seen_far_then_close_stays_one_survivor():
+    """Gazebo run 8: confirmed from 3 far frames ~0.9 m short, then close views at the true spot made a
+    second and third 'survivor' on the same mannequin (and used up max_survivors).  Now the close views
+    pull the track over and tracks that meet are merged; the position ends near the truth."""
+    tr = SurvivorTracker(merge_radius=1.2, min_hits=3, min_score=0.5, max_survivors=6)
+    truth = (2.0, 3.0)
+    t = 0.0
+    for _ in range(3):                                     # far (4 m), range short by 0.9 m
+        t += 0.5
+        tr.add(truth[0], truth[1] - 0.9, 0.9, t, rng=4.0)
+    assert tr.n_confirmed == 1
+    for k in range(6):                                     # close (1.2 m), nearly right
+        t += 0.5
+        tr.add(truth[0] + 0.05 * (k % 2), truth[1] - 0.1, 0.9, t, rng=1.2)
+    assert tr.n_confirmed == 1 and len(tr.tracks) == 1
+    s = tr.confirmed()[0]
+    assert s.id == 1 and math.hypot(s.x - truth[0], s.y - truth[1]) < 0.3, (s.x, s.y)
+    # two tracks that drift into each other merge into the older confirmed one
+    tr2 = SurvivorTracker(merge_radius=1.2, min_hits=1, min_score=0.5)
+    tr2.add(0.0, 0.0, 0.9, 1.0, rng=2.0)
+    tr2.add(1.5, 0.0, 0.9, 2.0, rng=2.0)
+    assert tr2.n_confirmed == 2
+    tr2.add(0.9, 0.0, 0.9, 3.0, rng=0.5)                  # close view between them: all one survivor
+    assert len(tr2.tracks) == 1 and tr2.confirmed()[0].id == 1
+
+
+def test_two_mannequins_1_5_m_apart_stay_two():
+    tr = SurvivorTracker(merge_radius=1.2, min_hits=3, min_score=0.5)
+    t = 0.0
+    for _ in range(4):
+        for x in (0.0, 1.5):
+            t += 0.3
+            tr.add(x, 0.0, 0.9, t, rng=1.5)
+    assert tr.n_confirmed == 2
+
+
+def test_far_view_1_5_m_off_merges_with_the_close_track():
+    """Run 9: a 4 m view placed mannequin #1 1.45 m off -> its own 'survivor'.  The gate grows with the
+    camera range (0.35 x 4 m = 1.4 m ... + the close track), so it stays one."""
+    tr = SurvivorTracker(merge_radius=1.2, min_hits=3, min_score=0.5)
+    t = 0.0
+    for _ in range(3):
+        t += 0.5
+        tr.add(0.0, 0.0, 0.9, t, rng=1.2)                  # close, right
+    for _ in range(3):
+        t += 0.5
+        tr.add(0.0, -1.45, 0.9, t, rng=4.5)                # far, 1.45 m off
+    assert tr.n_confirmed == 1 and len(tr.tracks) == 1
+    assert abs(tr.confirmed()[0].y) < 0.25

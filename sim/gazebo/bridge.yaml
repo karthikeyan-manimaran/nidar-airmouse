@@ -1,0 +1,36 @@
+# ros_gz_bridge: Gazebo sensors -> the ROS topics the NIDAR stack uses on the real drone
+- ros_topic_name: /clock
+  gz_topic_name: /clock
+  ros_type_name: rosgraph_msgs/msg/Clock
+  gz_type_name: gz.msgs.Clock
+  direction: GZ_TO_ROS
+- ros_topic_name: /scan                       # RPLidar S3 stand-in (frame "laser", 0 deg = nose)
+  gz_topic_name: /nidar/scan
+  ros_type_name: sensor_msgs/msg/LaserScan
+  gz_type_name: gz.msgs.LaserScan
+  direction: GZ_TO_ROS
+- ros_topic_name: /camera/color/image_raw     # survivor camera (IMX219 stand-in, 30 deg down)
+  gz_topic_name: /nidar/camera/image
+  ros_type_name: sensor_msgs/msg/Image
+  gz_type_name: gz.msgs.Image
+  direction: GZ_TO_ROS
+- ros_topic_name: /camera/color/camera_info
+  gz_topic_name: /nidar/camera/camera_info
+  ros_type_name: sensor_msgs/msg/CameraInfo
+  gz_type_name: gz.msgs.CameraInfo
+  direction: GZ_TO_ROS
+- ros_topic_name: /sim/chase/image            # video only
+  gz_topic_name: /nidar/chase/image
+  ros_type_name: sensor_msgs/msg/Image
+  gz_type_name: gz.msgs.Image
+  direction: GZ_TO_ROS
+- ros_topic_name: /sim/overview/image         # video only
+  gz_topic_name: /nidar/overview/image
+  ros_type_name: sensor_msgs/msg/Image
+  gz_type_name: gz.msgs.Image
+  direction: GZ_TO_ROS
+- ros_topic_name: /sim/poses                  # ground truth (video + localisation error)
+  gz_topic_name: /model/nidar_x500_0/pose
+  ros_type_name: tf2_msgs/msg/TFMessage
+  gz_type_name: gz.msgs.Pose_V
+  direction: GZ_TO_ROS

@@ -68,3 +68,19 @@ def depth_to_metres(depth: np.ndarray, encoding: str) -> np.ndarray:
 
 def stamp_to_sec(stamp) -> float:
     return stamp.sec + stamp.nanosec * 1e-9
+
+
+def numpy_to_image(arr: np.ndarray, encoding: str, stamp=None, frame_id: str = ""):
+    """HxW(xC) ndarray -> sensor_msgs/Image (bgr8 / rgb8 / mono8 / 16UC1 / 32FC1), no cv_bridge."""
+    from sensor_msgs.msg import Image
+    a = np.ascontiguousarray(arr)
+    m = Image()
+    if stamp is not None:
+        m.header.stamp = stamp
+    m.header.frame_id = frame_id
+    m.height, m.width = int(a.shape[0]), int(a.shape[1])
+    m.encoding = encoding
+    m.is_bigendian = 0
+    m.step = int(a.strides[0])
+    m.data = a.tobytes()
+    return m

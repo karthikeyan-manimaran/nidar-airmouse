@@ -14,6 +14,7 @@ class Frontier:
     rep: Tuple[int, int]             # representative cell (row, col), always traversable
     centroid_xy: Tuple[float, float]
     size: int                        # number of cells
+    fallback: bool = False           # camera goal INSIDE an unseen blob (no turnable viewpoint): last resort
 
 
 def find_frontiers(cm: CostMap, min_size: int = 3) -> List[Frontier]:

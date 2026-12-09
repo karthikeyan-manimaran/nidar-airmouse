@@ -30,6 +30,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Empty
+from visualization_msgs.msg import MarkerArray
 
 from .footprint import Footprint
 from .grid_utils import ArenaGrid, col_label
@@ -60,7 +61,7 @@ button{font:inherit;font-weight:700;border:0;border-radius:6px;padding:10px 16px
 <main>
 <div class="col"><div class="card"><h2>2D map &middot; live</h2><img id="map" alt="map" style="width:100%;max-width:1200px;height:auto;image-rendering:pixelated"></div></div>
 <div class="col">
-<div class="card"><h2>Live camera</h2><img src="/video.mjpg" alt="camera"></div>
+<div class="card"><h2>Live camera</h2><img id="video" alt="camera" style="width:100%"></div>
 <div class="card"><h2>Mission</h2>
 <div class="stats">
 <div><b id="surv">0 / 6</b><span>survivors tagged</span></div><div><b id="cell">-</b><span>drone grid box</span></div>
@@ -92,6 +93,14 @@ $('detail').textContent=r.detail+(r.slam_ok?'':'  [SLAM POSE LOST]')+(r.bubble?'
 $('tbar').style.width=Math.min(100,100*r.elapsed_s/r.time_limit_s)+'%';
 $('sv').innerHTML=r.survivors.map(s=>`<tr><td>${s.id}</td><td><b>${s.cell}</b></td><td>${s.x.toFixed(1)}, ${s.y.toFixed(1)}</td><td>${s.conf.toFixed(2)}</td></tr>`).join('');
 }catch(e){$('state').textContent='NO LINK'}}
+// live camera: fetch the newest JPEG, show it, ask for the next one. Works in every browser /
+// webview (some show only the FIRST frame of an MJPEG stream) and recovers by itself after a
+// GCS restart or Wi-Fi drop. /video.mjpg still exists for VLC etc.
+let vidBusy=0;
+function nextFrame(){if(vidBusy&&Date.now()-vidBusy<3000)return;vidBusy=Date.now();
+const i=new Image();i.onload=()=>{$('video').src=i.src;vidBusy=0;setTimeout(nextFrame,100)};
+i.onerror=()=>{vidBusy=0;setTimeout(nextFrame,1000)};i.src='/frame.jpg?'+Date.now()}
+setInterval(nextFrame,1000);nextFrame();
 function refreshMap(){const i=new Image();i.onload=()=>{$('map').src=i.src};i.src='/map.png?'+Date.now()}
 setInterval(poll,500);setInterval(refreshMap,700);poll();refreshMap();
 </script></body></html>"""
@@ -135,6 +144,7 @@ class GcsServer(Node):
         self.map = None
         self.status = None
         self.survivors = []
+        self.contacts = []                       # lidar contacts [(x, y, state, label)] from explore_node
         self.path = []
         self.goal = None
         self.start = None
@@ -150,11 +160,13 @@ class GcsServer(Node):
         self.create_subscription(OccupancyGrid, "/map", self.on_map, QOS_RELIABLE)
         self.create_subscription(MissionStatus, "/nidar/mission_status", self.on_status, QOS_RELIABLE)
         self.create_subscription(SurvivorArray, "/nidar/survivors", self.on_surv, QOS_LATCHED)
+        self.create_subscription(MarkerArray, "/nidar/lidar_contacts", self.on_contacts, QOS_RELIABLE)
         self.create_subscription(Path, "/nidar/nav/path", self.on_path, QOS_RELIABLE)
         self.create_subscription(PoseStamped, "/nidar/nav/goal", self.on_goal, QOS_RELIABLE)
         self.create_subscription(PoseStamped, "/nidar/start_pose", self.on_start, QOS_LATCHED)
         # camera frames cost CPU in Python: subscribe only while a browser shows the video
         self.image_topic, self.img_sub, self.viewers = g("image_topic"), None, 0
+        self.snap_t = 0.0             # last /frame.jpg request (the page polls snapshots)
         self.create_timer(1.0, self.update_image_sub)
         self.map_png, self.map_png_t = None, 0.0   # rendered map cache (render <= 2 Hz)
         # safety bubble: nearest lidar obstacle (distance from centre, bearing in body frame)
@@ -189,6 +201,10 @@ class GcsServer(Node):
     def on_surv(self, m):
         with self.lock:
             self.survivors = list(m.survivors)
+
+    def on_contacts(self, m):
+        with self.lock:
+            self.contacts = [(k.pose.position.x, k.pose.position.y, k.ns, k.text) for k in m.markers]
 
     def on_path(self, m):
         with self.lock:
@@ -279,10 +295,14 @@ class GcsServer(Node):
         d = self.nearest[0]
         return d, ("STRIKE" if d < self.b_in else "keep-out" if d < self.b_out else "clear")
 
+    def watching(self) -> bool:
+        """Someone shows the video: an open MJPEG stream or a snapshot asked for in the last 3 s."""
+        return self.viewers > 0 or time.time() - self.snap_t < 3.0
+
     def update_image_sub(self):
-        if self.viewers > 0 and self.img_sub is None:
+        if self.watching() and self.img_sub is None:
             self.img_sub = self.create_subscription(Image, self.image_topic, self.on_image, QOS_SENSOR)
-        elif self.viewers == 0 and self.img_sub is not None:
+        elif not self.watching() and self.img_sub is not None:
             self.destroy_subscription(self.img_sub)
             self.img_sub = None
             with self.lock:
@@ -309,7 +329,7 @@ class GcsServer(Node):
         last_msg = None
         while rclpy.ok():
             t0 = time.time()
-            if self.viewers == 0:
+            if not self.watching():
                 time.sleep(0.5)
                 continue
             with self.lock:
@@ -353,6 +373,7 @@ class GcsServer(Node):
     def render_map(self) -> bytes:
         with self.lock:
             m, surv, path, goal, start = self.map, list(self.survivors), list(self.path), self.goal, self.start
+            conts = list(self.contacts)
         pose = self.pose()
         if m is None:
             img = np.full((240, 480, 3), 40, np.uint8)
@@ -452,6 +473,17 @@ class GcsServer(Node):
             sx, sy = px(start[0], start[1])
             cv2.rectangle(crop, (sx - 8, sy - 8), (sx + 8, sy + 8), (60, 160, 60), 2)
             cv2.putText(crop, "ENTRY/EXIT", (sx + 10, sy - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (40, 120, 40), 1, cv2.LINE_AA)
+        # lidar contacts (person-sized objects the lidar found; the camera checks each one)
+        ccol = {"look": (0, 140, 255), "checked": (150, 150, 150), "unreachable": (0, 200, 255),
+                "survivor": (40, 170, 40)}
+        for cx_, cy_, st, lab in conts:
+            if st == "survivor":
+                continue                                         # drawn as the survivor below
+            q = px(cx_, cy_)
+            col = ccol.get(st, (150, 150, 150))
+            cv2.drawMarker(crop, q, col, cv2.MARKER_DIAMOND, 16, 2, cv2.LINE_AA)
+            cv2.putText(crop, lab + ("?" if st == "look" else ""), (q[0] + 9, q[1] - 7), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, col, 1, cv2.LINE_AA)
         for sv in surv:
             sx, sy = px(sv.position.x, sv.position.y)
             cv2.circle(crop, (sx, sy), 11, (0, 0, 230), -1, cv2.LINE_AA)
@@ -566,6 +598,11 @@ class GcsServer(Node):
                         self._send(200, node.state_json(), "application/json")
                     elif path == "/map.png":
                         self._send(200, node.map_png_cached(), "image/png")
+                    elif path == "/frame.jpg":
+                        node.snap_t = time.time()
+                        with node.jpg_cond:
+                            jpg = node.jpg
+                        self._send(200, jpg if jpg is not None else node.video_frame(), "image/jpeg")
                     elif path == "/video.mjpg":
                         # small send buffer: on a slow link frames are DROPPED instead of queued,
                         # so the picture stays live (no growing delay)

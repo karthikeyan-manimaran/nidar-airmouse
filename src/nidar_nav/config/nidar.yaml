@@ -115,7 +115,7 @@ nidar_mission:
 nidar_yolo:
   ros__parameters:
     task: segment
-    conf: 0.35              # whole_body + head / torso / limb; the localizer keeps whole_body >= 0.5
+    conf: 0.35              # all classes; the localizer groups parts and applies per-class minimums
     imgsz: 640
     max_rate_hz: 12.0
 
@@ -124,13 +124,31 @@ nidar_survivors:
   ros__parameters:
     depth_topic: /camera/aligned_depth_to_color/image_raw
     info_topic: /camera/color/camera_info
-    target_labels: ["whole_body"]   # NIDAR survivor detector: the whole-body BOX locates a person
-    min_score: 0.5          # README rule: whole_body >= 0.5 ...
-    min_hits: 3             # ... in 3-5 frames (distinct frames before a survivor is "confirmed")
-    merge_radius: 0.6       # two detections closer than this are the same survivor
+    # Competition survivors are MANNEQUINS, and at 1 m height the camera often sees only a head, the legs or a
+    # torso: every class of the team detector is evidence.  Boxes of one frame are grouped into person
+    # candidates (parts inside a whole_body box / touching parts); evidence = 1 - prod(1 - best per class).
+    target_labels: ["whole_body", "head", "torso", "limb"]
+    min_score_whole_body: 0.45
+    min_score_head: 0.45
+    min_score_torso: 0.45
+    min_score_limb: 0.50
+    limb_only_factor: 0.8   # only limbs in view -> evidence x0.8 (chair / table / rack legs look like limbs)
+    min_score: 0.5          # candidate evidence needed per frame
+    min_hits: 3             # distinct frames that agree on the map position ...
+    min_evidence: 1.6       # ... with this much summed evidence before a survivor is "confirmed"
+    check_size: true        # reject boxes whose metric size is impossible for that part
+    merge_radius: 1.2       # two detections closer than this are the same survivor (far views are
+                            #   0.5-1 m off; tracks that converge are merged - one marker per mannequin)
     max_survivors: 6
-    use_lidar: true         # use the RPLidar range on the detection bearing when it agrees with depth
+    use_lidar: false        # RPLidar range on the detection bearing: OFF - at ~1 m flight height the lidar
+                            #   plane passes ABOVE lying (0.36 m) / sitting (0.73 m) mannequins and only hits
+                            #   the wall behind (Gazebo run 18: 0.88 m median error with it, 0.41 m without)
     lidar_gate: 0.45
+    use_floor: true         # no / invalid depth (IMX219 pair unsynced, no calibration): range from the
+    floor_z: -0.20          #   floor plane - box bottom = where the survivor touches the floor (m, odom z)
+    rng_cam_dz: 0.07        # camera height above the downward rangefinder (m) - the floor cue uses the
+                            #   rangefinder for the camera height (floor_z only without one).  sim 0.07;
+                            #   MEASURE on the drone: IMX219 lens height minus HereFlow lens height
 
 # ---- forward depth tunnel check --------------------------------------------
 nidar_depth_safety:

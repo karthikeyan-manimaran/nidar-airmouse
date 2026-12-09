@@ -2,8 +2,9 @@
 """Adapter: runs the NIDAR survivor detector (YOLO26s-seg, classes whole_body / head / torso / limb,
 models/NIDAR_survivor_FINAL_stageB.pt) on the colour stream and publishes
 nidar_msgs/DetectionArray (/nidar/detections).  Boxes only (the README: the whole-body OUTLINE is weak,
-the BOX is excellent).  survivor_localizer turns `whole_body` boxes seen in >= min_hits frames into
-survivors; head / torso / limb are published too (extra evidence, GCS).
+the BOX is excellent).  survivor_localizer groups the boxes of a frame into person candidates (a head, the
+legs or a torso alone also count - at 1 m height a mannequin is often only partly in view) and confirms a
+survivor after >= min_hits frames.
 
 On the Orin export the TensorRT engine ONCE on the Orin itself: scripts/setup_survivor_model.sh
 (model_path *.engine is used when it exists, else the .pt).
@@ -31,7 +32,7 @@ class YoloNode(Node):
         d("model_path", os.path.expanduser("~/nidar/models/NIDAR_survivor_FINAL_stageB.engine"))
         d("task", "segment")        # the survivor model is a -seg model (TensorRT engines need the task)
         d("image_topic", "/camera/color/image_raw")
-        d("conf", 0.35)             # publish parts too; the localizer keeps whole_body >= its min_score
+        d("conf", 0.35)             # publish all parts; the localizer applies per-class minimums (0.45-0.5)
         d("imgsz", 640)
         d("device", "0")            # "0" = first GPU (Orin), "cpu" for a laptop test
         d("max_rate_hz", 12.0)
@@ -56,8 +57,8 @@ class YoloNode(Node):
             return
         self.last = t
         frame = image_to_numpy(m)
-        if m.encoding == "bgr8":
-            frame = frame[:, :, ::-1]          # ultralytics expects RGB ndarray
+        if m.encoding == "rgb8":                 # ultralytics takes numpy images in OpenCV (BGR) order,
+            frame = frame[:, :, ::-1].copy()     # like its training data (cv2.imread); bgr8 goes as is
         res = self.model.predict(frame, conf=self.conf, imgsz=self.imgsz, device=self.device, verbose=False)[0]
         out = DetectionArray()
         out.header = m.header

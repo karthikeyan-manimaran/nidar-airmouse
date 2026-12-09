@@ -17,3 +17,7 @@ __pycache__/
 *.onnx
 # survivor detector delivery zip (the .pt goes to the Orin by scp, see README 3 / YOLO)
 *.zip
+calib_pairs/
+sim/out/
+sim/gazebo/out/
+sim/gazebo/generated/
