@@ -152,4 +152,6 @@ echo
 
 LAUNCH_ARGS=(fcu_url:="$FCU_URL" lidar_port:="$LIDAR" lidar_baud:="$LIDAR_BAUD" slam_mode:="${SLAM_MODE:-odom}")
 [ -n "$YOLO" ] && LAUNCH_ARGS+=(start_yolo:=true yolo_model:="$YOLO")
+# the power-up obstacle avoidance (nidar-avoid) holds the Pixhawk serial port + lidar: free them
+systemctl --user stop nidar-avoid 2>/dev/null || true
 exec ros2 launch nidar_nav bringup.launch.py "${LAUNCH_ARGS[@]}"

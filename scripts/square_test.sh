@@ -43,6 +43,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# the power-up obstacle avoidance (nidar-avoid) holds the Pixhawk serial port + lidar: free them
+systemctl --user stop nidar-avoid 2>/dev/null || true
+give_back() { systemctl --user is-enabled --quiet nidar-avoid 2>/dev/null && systemctl --user start --no-block nidar-avoid 2>/dev/null || true; }
+trap give_back EXIT
 if pgrep -f "bringup.launch.py" >/dev/null; then
   echo "[square] the nidar stack is running - stop it first (Ctrl-C in its terminal)"; exit 1
 fi
@@ -77,7 +81,7 @@ NODES=("mavros/mavros_node" "sllidar_ros2/sllidar_node" "slam_toolbox/async_slam
 stop_nodes() { for n in "${NODES[@]}"; do pkill -f "$n" 2>/dev/null || true; done; }
 stop_nodes; sleep 2                              # stale nodes from a previous run hold the serial port
 PIDS=()
-cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; stop_nodes; wait 2>/dev/null || true; }
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; stop_nodes; wait 2>/dev/null || true; give_back; }
 trap cleanup EXIT
 
 ros2 launch nidar_nav mavros.launch.py fcu_url:="$FCU_URL" > /dev/shm/square_mavros.log 2>&1 &
